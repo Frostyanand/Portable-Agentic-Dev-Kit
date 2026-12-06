@@ -134,10 +134,25 @@ if ($ProxyConns) {
     }
 }
 
-# 4. Stop any orphaned llama-server / opencode binaries belonging to this portable root
-Get-Process -Name "llama-server","opencode" -ErrorAction SilentlyContinue | Where-Object {
+# 4. Stop any orphaned llama-server / opencode / agent-browser binaries belonging to this portable root
+Get-Process -Name "llama-server","opencode","agent-browser" -ErrorAction SilentlyContinue | Where-Object {
     $_.Path -and ($_.Path -like "*$ProjectRoot*")
 } | Stop-Process -Force -ErrorAction SilentlyContinue
+
+# 5. Stop any background QA dev servers started via qa-env
+$MemRoot = Join-Path $ProjectRoot "agent\workspace_memory"
+if (Test-Path $MemRoot) {
+    Get-ChildItem -Path $MemRoot -Filter "qa_server.json" -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            $srvInfo = Get-Content -Path $_.FullName -Raw | ConvertFrom-Json
+            if ($srvInfo.pid) {
+                $null = & taskkill.exe /F /T /PID ([int]$srvInfo.pid) 2>$null
+                if (-not $Quiet) { Write-Host "Stopped QA dev server (PID: $($srvInfo.pid), Port: $($srvInfo.port))." -ForegroundColor Green }
+            }
+            Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue
+        } catch {}
+    }
+}
 
 if (-not $Quiet) {
     Write-Host "========================================`n" -ForegroundColor Cyan

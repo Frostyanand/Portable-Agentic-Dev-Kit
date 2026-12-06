@@ -173,12 +173,44 @@ namespace PortableOllama
             using (upResp)
             {
                 resp.StatusCode = (int)upResp.StatusCode;
-                if (!string.IsNullOrEmpty(upResp.ContentType))
-                    resp.ContentType = upResp.ContentType;
-                using (var inStream = upResp.GetResponseStream())
+                string ctype = upResp.ContentType ?? "";
+                if (!string.IsNullOrEmpty(ctype))
+                    resp.ContentType = ctype;
+
+                bool isSseResp = ctype.IndexOf("text/event-stream", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (isSseResp)
                 {
-                    if (inStream != null)
-                        inStream.CopyTo(resp.OutputStream);
+                    resp.SendChunked = true;
+                    resp.Headers["Cache-Control"] = "no-cache";
+                    using (var inStream = upResp.GetResponseStream())
+                    using (var sr = new StreamReader(inStream, Encoding.UTF8))
+                    {
+                        string line;
+                        while ((line = sr.ReadLine()) != null)
+                        {
+                            byte[] lineBytes = Encoding.UTF8.GetBytes(line + "\n");
+                            resp.OutputStream.Write(lineBytes, 0, lineBytes.Length);
+                            if (line.Length == 0 || line.StartsWith("data:", StringComparison.Ordinal))
+                                resp.OutputStream.Flush();
+                        }
+                    }
+                    resp.OutputStream.Flush();
+                }
+                else
+                {
+                    using (var inStream = upResp.GetResponseStream())
+                    {
+                        if (inStream != null)
+                        {
+                            byte[] buf = new byte[8192];
+                            int n;
+                            while ((n = inStream.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                resp.OutputStream.Write(buf, 0, n);
+                                resp.OutputStream.Flush();
+                            }
+                        }
+                    }
                 }
                 resp.Close();
             }
@@ -264,32 +296,81 @@ namespace PortableOllama
             }
 
             string reqModelName = reqJson.ContainsKey("model") ? Convert.ToString(reqJson["model"]) : "";
-            if (!reqModelName.ToLowerInvariant().Contains("deepseek-r1"))
+            string outModelName = reqModelName;
+            bool isThinkVariant = reqModelName.EndsWith("-think", StringComparison.OrdinalIgnoreCase);
+            string baseModelName = isThinkVariant ? reqModelName.Substring(0, reqModelName.Length - 6) : reqModelName;
+            if (isThinkVariant && !string.IsNullOrEmpty(baseModelName))
             {
-                double curTemp = 1.0;
-                bool hasTemp = reqJson.ContainsKey("temperature") && reqJson["temperature"] != null &&
-                               double.TryParse(Convert.ToString(reqJson["temperature"]), out curTemp);
-                if (!hasTemp || curTemp >= 0.89)
-                    reqJson["temperature"] = 0.25;
+                reqJson["model"] = baseModelName;
+            }
 
-                double curTopP = 1.0;
-                bool hasTopP = reqJson.ContainsKey("top_p") && reqJson["top_p"] != null &&
-                               double.TryParse(Convert.ToString(reqJson["top_p"]), out curTopP);
-                if (!hasTopP || curTopP >= 0.98)
-                    reqJson["top_p"] = 0.85;
+            string lowerBaseModel = baseModelName.ToLowerInvariant();
+            bool isDeepSeekR1 = lowerBaseModel.Contains("deepseek-r1");
+            bool isDualThinkQwen = (lowerBaseModel.StartsWith("qwen3.5:") || lowerBaseModel.StartsWith("qwen3:")) &&
+                                   !lowerBaseModel.Contains("coder");
 
-                if (!reqJson.ContainsKey("frequency_penalty") || reqJson["frequency_penalty"] == null)
-                    reqJson["frequency_penalty"] = 0.05;
+            if (!isDeepSeekR1)
+            {
+                bool suppressThinking = false;
+                if (isThinkVariant)
+                {
+                    // Even on explicit -think models, suppress hidden CoT loops on internal title/summary prompts (even if OpenCode passes tools).
+                    suppressThinking = IsBackgroundUtilityPrompt(reqJson);
+                }
+                else if (isDualThinkQwen)
+                {
+                    // Standard (normal) dual-mode Qwen3/3.5 profile defaults to fast non-thinking mode.
+                    suppressThinking = true;
+                }
+                else if (!hasTools)
+                {
+                    suppressThinking = true;
+                }
 
-                // Disable slow multi-thousand-token <think> blocks on non-tool utility calls (e.g. session title generation)
-                if (!hasTools)
+                if (suppressThinking)
                 {
                     reqJson["think"] = false;
                     reqJson["reasoning_effort"] = "none";
                 }
+                else if (isThinkVariant)
+                {
+                    reqJson["think"] = true;
+                    if (reqJson.ContainsKey("reasoning_effort") &&
+                        string.Equals(Convert.ToString(reqJson["reasoning_effort"]), "none", StringComparison.OrdinalIgnoreCase))
+                    {
+                        reqJson.Remove("reasoning_effort");
+                    }
+                }
+
+                bool activeThinkingMode = isThinkVariant && !suppressThinking;
+                double curTemp = 1.0;
+                bool hasTemp = reqJson.ContainsKey("temperature") && reqJson["temperature"] != null &&
+                               double.TryParse(Convert.ToString(reqJson["temperature"]), out curTemp);
+                if (activeThinkingMode)
+                {
+                    // Qwen3/3.5 Thinking mode requires temp ~0.6 + top_p ~0.95; greedy/low temps (<=0.3) trigger <think> loops.
+                    if (!hasTemp || curTemp < 0.5 || curTemp >= 0.95)
+                        reqJson["temperature"] = 0.6;
+                    reqJson["top_p"] = 0.95;
+                    reqJson["frequency_penalty"] = 0.0;
+                }
+                else
+                {
+                    if (!hasTemp || curTemp >= 0.89)
+                        reqJson["temperature"] = 0.25;
+
+                    double curTopP = 1.0;
+                    bool hasTopP = reqJson.ContainsKey("top_p") && reqJson["top_p"] != null &&
+                                   double.TryParse(Convert.ToString(reqJson["top_p"]), out curTopP);
+                    if (!hasTopP || curTopP >= 0.98)
+                        reqJson["top_p"] = 0.85;
+
+                    if (!reqJson.ContainsKey("frequency_penalty") || reqJson["frequency_penalty"] == null)
+                        reqJson["frequency_penalty"] = 0.05;
+                }
             }
 
-            // Normalize assistant tool_calls history & prune oversized historical tool outputs
+            // Normalize assistant tool_calls history, strip stale reasoning fields & prune oversized tool outputs
             if (reqJson.ContainsKey("messages") && reqJson["messages"] is object[])
             {
                 var msgs = (object[])reqJson["messages"];
@@ -299,6 +380,11 @@ namespace PortableOllama
                     var mDict = msgs[mi] as Dictionary<string, object>;
                     if (mDict == null || !mDict.ContainsKey("role")) continue;
                     string role = Convert.ToString(mDict["role"]);
+                    if (role == "assistant")
+                    {
+                        mDict.Remove("reasoning");
+                        mDict.Remove("reasoning_content");
+                    }
                     if (role == "assistant" && mDict.ContainsKey("tool_calls") &&
                         mDict["tool_calls"] is object[] && ((object[])mDict["tool_calls"]).Length > 0)
                     {
@@ -346,7 +432,7 @@ namespace PortableOllama
             var upReq = CreateUpstreamRequest(req, pathAndQuery, forwardBytes);
             if (isStream)
             {
-                string reqModel = reqJson.ContainsKey("model") ? Convert.ToString(reqJson["model"]) : "qwen2.5-coder:7b";
+                string reqModel = !string.IsNullOrEmpty(outModelName) ? outModelName : "qwen2.5-coder:7b";
                 HandleStreamingToolResponse(upReq, resp, ser, allowedTools, reqModel);
                 return;
             }
@@ -440,6 +526,8 @@ namespace PortableOllama
 
             var outLock = new object();
             bool finishedReading = false;
+            bool firstRealChunkSent = false;
+            bool sentRole = false;
 
             try
             {
@@ -451,10 +539,10 @@ namespace PortableOllama
 
             var pingTimer = new Timer(delegate
             {
-                if (finishedReading) return;
+                if (finishedReading || firstRealChunkSent) return;
                 lock (outLock)
                 {
-                    if (finishedReading) return;
+                    if (finishedReading || firstRealChunkSent) return;
                     try
                     {
                         byte[] ping = Encoding.UTF8.GetBytes(": keepalive\n\n");
@@ -465,14 +553,15 @@ namespace PortableOllama
                 }
             }, null, 3000, 3000);
 
-            var rawSseLines = new List<string>();
             string modelName = string.IsNullOrEmpty(defaultModel) ? "qwen2.5-coder:7b" : defaultModel;
             string chatId = "chatcmpl-" + Guid.NewGuid().ToString("N").Substring(0, 8);
             long created = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
-            var contentBuilder = new StringBuilder();
-            var reasoningBuilder = new StringBuilder();
+            var pendingText = new StringBuilder();
             bool upstreamNativeToolCalls = false;
+            bool capturingFallbackTool = false;
+            bool emittedNormalizedTools = false;
             bool sawFinishReason = false;
+            string lastFinishReason = null;
             string streamErrMsg = null;
             object usageObj = null;
 
@@ -507,7 +596,6 @@ namespace PortableOllama
                         string line;
                         while ((line = sr.ReadLine()) != null)
                         {
-                            rawSseLines.Add(line);
                             if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
                             string data = line.Substring(5).Trim();
                             if (data == "[DONE]") continue;
@@ -516,9 +604,8 @@ namespace PortableOllama
                             {
                                 var chunk = ser.DeserializeObject(data) as Dictionary<string, object>;
                                 if (chunk == null) continue;
-                                if (chunk.ContainsKey("id")) chatId = Convert.ToString(chunk["id"]);
-                                if (chunk.ContainsKey("model")) modelName = Convert.ToString(chunk["model"]);
-                                if (chunk.ContainsKey("created")) created = Convert.ToInt64(chunk["created"]);
+                                if (chunk.ContainsKey("id") && chunk["id"] != null) chatId = Convert.ToString(chunk["id"]);
+                                if (chunk.ContainsKey("created") && chunk["created"] != null) created = Convert.ToInt64(chunk["created"]);
                                 if (chunk.ContainsKey("usage") && chunk["usage"] != null) usageObj = chunk["usage"];
 
                                 if (chunk.ContainsKey("choices"))
@@ -530,27 +617,96 @@ namespace PortableOllama
                                         if (ch != null && ch.ContainsKey("finish_reason") && ch["finish_reason"] != null &&
                                             !string.IsNullOrEmpty(Convert.ToString(ch["finish_reason"])))
                                         {
-                                            sawFinishReason = true;
+                                            lastFinishReason = Convert.ToString(ch["finish_reason"]);
                                         }
+
                                         var delta = ch != null && ch.ContainsKey("delta") ? ch["delta"] as Dictionary<string, object> : null;
                                         if (delta != null)
                                         {
+                                            // 1. Stream reasoning/thinking tokens immediately as they arrive.
+                                            string rChunk = "";
+                                            if (delta.ContainsKey("reasoning") && delta["reasoning"] != null)
+                                                rChunk += Convert.ToString(delta["reasoning"]);
+                                            if (delta.ContainsKey("reasoning_content") && delta["reasoning_content"] != null)
+                                                rChunk += Convert.ToString(delta["reasoning_content"]);
+
+                                            if (!string.IsNullOrEmpty(rChunk))
+                                            {
+                                                EmitLiveDelta(resp.OutputStream, outLock, ser, chatId, created, modelName,
+                                                    new Dictionary<string, object> { { "reasoning_content", rChunk } },
+                                                    null, null, ref sentRole, ref firstRealChunkSent);
+                                            }
+
+                                            // 2. Native tool_calls -> flush any safe text, then forward tool_calls live.
                                             var tcs = delta.ContainsKey("tool_calls") ? delta["tool_calls"] as object[] : null;
                                             if (tcs != null && tcs.Length > 0)
                                             {
                                                 upstreamNativeToolCalls = true;
+                                                if (!capturingFallbackTool && pendingText.Length > 0)
+                                                {
+                                                    string flushPre = pendingText.ToString();
+                                                    pendingText.Clear();
+                                                    if (!string.IsNullOrEmpty(flushPre))
+                                                    {
+                                                        EmitLiveDelta(resp.OutputStream, outLock, ser, chatId, created, modelName,
+                                                            new Dictionary<string, object> { { "content", flushPre } },
+                                                            null, null, ref sentRole, ref firstRealChunkSent);
+                                                    }
+                                                }
+                                                EmitLiveDelta(resp.OutputStream, outLock, ser, chatId, created, modelName,
+                                                    new Dictionary<string, object> { { "tool_calls", tcs } },
+                                                    null, null, ref sentRole, ref firstRealChunkSent);
                                             }
+
+                                            // 3. Stream content tokens live while holding back only potential fallback <tool_call>/JSON prefixes.
                                             if (delta.ContainsKey("content") && delta["content"] != null)
                                             {
-                                                contentBuilder.Append(Convert.ToString(delta["content"]));
-                                            }
-                                            if (delta.ContainsKey("reasoning") && delta["reasoning"] != null)
-                                            {
-                                                reasoningBuilder.Append(Convert.ToString(delta["reasoning"]));
-                                            }
-                                            if (delta.ContainsKey("reasoning_content") && delta["reasoning_content"] != null)
-                                            {
-                                                reasoningBuilder.Append(Convert.ToString(delta["reasoning_content"]));
+                                                string piece = Convert.ToString(delta["content"]);
+                                                if (!string.IsNullOrEmpty(piece))
+                                                {
+                                                    if (upstreamNativeToolCalls)
+                                                    {
+                                                        EmitLiveDelta(resp.OutputStream, outLock, ser, chatId, created, modelName,
+                                                            new Dictionary<string, object> { { "content", piece } },
+                                                            null, null, ref sentRole, ref firstRealChunkSent);
+                                                    }
+                                                    else
+                                                    {
+                                                        pendingText.Append(piece);
+                                                        if (!capturingFallbackTool)
+                                                        {
+                                                            string buf = pendingText.ToString();
+                                                            int toolStart = FindDefiniteFallbackToolStart(buf, allowedTools);
+                                                            if (toolStart >= 0)
+                                                            {
+                                                                if (toolStart > 0)
+                                                                {
+                                                                    string pre = buf.Substring(0, toolStart);
+                                                                    EmitLiveDelta(resp.OutputStream, outLock, ser, chatId, created, modelName,
+                                                                        new Dictionary<string, object> { { "content", pre } },
+                                                                        null, null, ref sentRole, ref firstRealChunkSent);
+                                                                }
+                                                                pendingText.Clear();
+                                                                pendingText.Append(buf.Substring(toolStart));
+                                                                capturingFallbackTool = true;
+                                                            }
+                                                            else
+                                                            {
+                                                                int holdBack = GetSuspiciousTailLength(buf, allowedTools);
+                                                                int flushLen = buf.Length - holdBack;
+                                                                if (flushLen > 0)
+                                                                {
+                                                                    string safeChunk = buf.Substring(0, flushLen);
+                                                                    pendingText.Clear();
+                                                                    if (holdBack > 0) pendingText.Append(buf.Substring(flushLen));
+                                                                    EmitLiveDelta(resp.OutputStream, outLock, ser, chatId, created, modelName,
+                                                                        new Dictionary<string, object> { { "content", safeChunk } },
+                                                                        null, null, ref sentRole, ref firstRealChunkSent);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -574,7 +730,7 @@ namespace PortableOllama
 
             lock (outLock)
             {
-                if (!string.IsNullOrEmpty(streamErrMsg) && rawSseLines.Count == 0)
+                if (!string.IsNullOrEmpty(streamErrMsg) && !firstRealChunkSent)
                 {
                     Log("Emitting SSE error chunk: " + streamErrMsg);
                     WriteSseChunk(resp.OutputStream, ser, chatId, created, modelName,
@@ -586,94 +742,177 @@ namespace PortableOllama
                     return;
                 }
 
-                if (upstreamNativeToolCalls)
+                if (pendingText.Length > 0)
                 {
-                    Log("Upstream emitted native tool_calls; forwarding SSE untouched.");
-                    var sb = new StringBuilder();
-                    foreach (var l in rawSseLines)
+                    string tail = pendingText.ToString();
+                    string remainingText = "";
+                    var extracted = !upstreamNativeToolCalls
+                        ? TryExtractToolCalls(tail, allowedTools, ser, out remainingText)
+                        : new List<Dictionary<string, object>>();
+
+                    if (extracted.Count > 0)
                     {
-                        if (l.Trim() == "data: [DONE]") continue;
-                        sb.Append(l).Append('\n');
-                    }
-                    byte[] rawOut = Encoding.UTF8.GetBytes(sb.ToString());
-                    resp.OutputStream.Write(rawOut, 0, rawOut.Length);
-                    if (!sawFinishReason)
-                    {
+                        emittedNormalizedTools = true;
+                        Log("Normalized " + extracted.Count + " streamed tool call(s) from model content.");
+
+                        if (!string.IsNullOrWhiteSpace(remainingText))
+                        {
+                            var preDelta = new Dictionary<string, object> { { "content", remainingText } };
+                            if (!sentRole) { preDelta["role"] = "assistant"; sentRole = true; }
+                            WriteSseChunk(resp.OutputStream, ser, chatId, created, modelName, preDelta, null, null);
+                        }
+                        else if (!sentRole)
+                        {
+                            sentRole = true;
+                            WriteSseChunk(resp.OutputStream, ser, chatId, created, modelName,
+                                new Dictionary<string, object> { { "role", "assistant" } }, null, null);
+                        }
+
+                        var deltaToolCalls = new List<object>();
+                        for (int i = 0; i < extracted.Count; i++)
+                        {
+                            var tc = extracted[i];
+                            var fn = tc["function"] as Dictionary<string, object>;
+                            deltaToolCalls.Add(new Dictionary<string, object>
+                            {
+                                { "index", i },
+                                { "id", tc["id"] },
+                                { "type", "function" },
+                                { "function", new Dictionary<string, object>
+                                    {
+                                        { "name", fn["name"] },
+                                        { "arguments", fn["arguments"] }
+                                    }
+                                }
+                            });
+                        }
+
+                        WriteSseChunk(resp.OutputStream, ser, chatId, created, modelName,
+                            new Dictionary<string, object> { { "tool_calls", deltaToolCalls.ToArray() } }, null, null);
+
                         WriteSseChunk(resp.OutputStream, ser, chatId, created, modelName,
                             new Dictionary<string, object>(), "tool_calls", usageObj);
+                        sawFinishReason = true;
                     }
-                    byte[] doneBytes = Encoding.UTF8.GetBytes("data: [DONE]\n\n");
-                    resp.OutputStream.Write(doneBytes, 0, doneBytes.Length);
-                    resp.OutputStream.Flush();
-                    resp.Close();
-                    return;
-                }
-
-                string fullContent = contentBuilder.ToString();
-                string leadingReasoning = reasoningBuilder.ToString();
-                string remainingText;
-                var extracted = TryExtractToolCalls(fullContent, allowedTools, ser, out remainingText);
-
-                if (extracted.Count > 0)
-                {
-                    Log("Normalized " + extracted.Count + " streamed tool call(s) from model content.");
-
-                    var firstDelta = new Dictionary<string, object> { { "role", "assistant" } };
-                    if (!string.IsNullOrEmpty(leadingReasoning))
-                        firstDelta["reasoning_content"] = leadingReasoning;
-
-                    WriteSseChunk(resp.OutputStream, ser, chatId, created, modelName, firstDelta, null, null);
-
-                    var deltaToolCalls = new List<object>();
-                    for (int i = 0; i < extracted.Count; i++)
+                    else
                     {
-                        var tc = extracted[i];
-                        var fn = tc["function"] as Dictionary<string, object>;
-                        deltaToolCalls.Add(new Dictionary<string, object>
-                        {
-                            { "index", i },
-                            { "id", tc["id"] },
-                            { "type", "function" },
-                            { "function", new Dictionary<string, object>
-                                {
-                                    { "name", fn["name"] },
-                                    { "arguments", fn["arguments"] }
-                                }
-                            }
-                        });
+                        var tailDelta = new Dictionary<string, object> { { "content", tail } };
+                        if (!sentRole) { tailDelta["role"] = "assistant"; sentRole = true; }
+                        WriteSseChunk(resp.OutputStream, ser, chatId, created, modelName, tailDelta, null, null);
                     }
-
-                    WriteSseChunk(resp.OutputStream, ser, chatId, created, modelName,
-                        new Dictionary<string, object> { { "tool_calls", deltaToolCalls.ToArray() } }, null, null);
-
-                    WriteSseChunk(resp.OutputStream, ser, chatId, created, modelName,
-                        new Dictionary<string, object>(), "tool_calls", usageObj);
-
-                    byte[] doneBytes = Encoding.UTF8.GetBytes("data: [DONE]\n\n");
-                    resp.OutputStream.Write(doneBytes, 0, doneBytes.Length);
-                    resp.OutputStream.Flush();
-                    resp.Close();
-                    return;
                 }
 
-                var plainSb = new StringBuilder();
-                foreach (var l in rawSseLines)
-                {
-                    if (l.Trim() == "data: [DONE]") continue;
-                    plainSb.Append(l).Append('\n');
-                }
-                byte[] plainOut = Encoding.UTF8.GetBytes(plainSb.ToString());
-                resp.OutputStream.Write(plainOut, 0, plainOut.Length);
                 if (!sawFinishReason)
                 {
+                    string finalReason = emittedNormalizedTools || upstreamNativeToolCalls
+                        ? "tool_calls"
+                        : (!string.IsNullOrEmpty(lastFinishReason) ? lastFinishReason : "stop");
                     WriteSseChunk(resp.OutputStream, ser, chatId, created, modelName,
-                        new Dictionary<string, object>(), "stop", usageObj);
+                        new Dictionary<string, object>(), finalReason, usageObj);
                 }
-                byte[] plainDone = Encoding.UTF8.GetBytes("data: [DONE]\n\n");
-                resp.OutputStream.Write(plainDone, 0, plainDone.Length);
+
+                byte[] doneBytes = Encoding.UTF8.GetBytes("data: [DONE]\n\n");
+                resp.OutputStream.Write(doneBytes, 0, doneBytes.Length);
                 resp.OutputStream.Flush();
                 resp.Close();
             }
+        }
+
+        private static void EmitLiveDelta(Stream outStream, object outLock, JavaScriptSerializer ser, string chatId, long created,
+            string modelName, Dictionary<string, object> delta, string finishReason, object usage, ref bool sentRole, ref bool firstRealChunkSent)
+        {
+            lock (outLock)
+            {
+                if (!sentRole)
+                {
+                    delta["role"] = "assistant";
+                    sentRole = true;
+                }
+                WriteSseChunk(outStream, ser, chatId, created, modelName, delta, finishReason, usage);
+                outStream.Flush();
+                firstRealChunkSent = true;
+            }
+        }
+
+        private static bool IsBackgroundUtilityPrompt(Dictionary<string, object> reqJson)
+        {
+            if (reqJson == null || !reqJson.ContainsKey("messages")) return false;
+            var msgs = reqJson["messages"] as object[];
+            if (msgs == null || msgs.Length == 0) return false;
+            var checkSb = new StringBuilder();
+            int limit = Math.Min(msgs.Length, 2);
+            for (int i = 0; i < limit; i++)
+            {
+                var m = msgs[i] as Dictionary<string, object>;
+                if (m != null && m.ContainsKey("content") && m["content"] != null)
+                {
+                    checkSb.Append(Convert.ToString(m["content"])).Append('\n');
+                }
+            }
+            string lower = checkSb.ToString().ToLowerInvariant();
+            return lower.Contains("you name conversations") ||
+                   lower.Contains("list of past sessions") ||
+                   lower.Contains("generate a title") ||
+                   lower.Contains("title generator") ||
+                   lower.Contains("short title") ||
+                   lower.Contains("concise title") ||
+                   lower.Contains("title for the") ||
+                   lower.Contains("title the user") ||
+                   lower.Contains("brief title");
+        }
+
+        private static int FindDefiniteFallbackToolStart(string buf, Dictionary<string, string> allowedTools)
+        {
+            if (string.IsNullOrEmpty(buf) || allowedTools == null || allowedTools.Count == 0) return -1;
+            int best = -1;
+
+            int xmlIdx = buf.IndexOf("<tool_call", StringComparison.OrdinalIgnoreCase);
+            if (xmlIdx >= 0) best = xmlIdx;
+
+            int fnIdx = buf.IndexOf("<function=", StringComparison.OrdinalIgnoreCase);
+            if (fnIdx >= 0 && (best < 0 || fnIdx < best)) best = fnIdx;
+
+            var mJson = Regex.Match(buf, @"(?is)(?:^|\n)\s*(?:```json\s*)?\{\s*""(?:name|tool|function)""");
+            if (mJson.Success && (best < 0 || mJson.Index < best)) best = mJson.Index;
+
+            foreach (var k in allowedTools.Keys)
+            {
+                var mNamed = Regex.Match(buf, @"(?m)(?:^|\n)\s*" + Regex.Escape(k) + @"\s*\{");
+                if (mNamed.Success && (best < 0 || mNamed.Index < best)) best = mNamed.Index;
+            }
+            return best;
+        }
+
+        private static int GetSuspiciousTailLength(string buf, Dictionary<string, string> allowedTools)
+        {
+            if (string.IsNullOrEmpty(buf)) return 0;
+            int maxCheck = Math.Min(buf.Length, 28);
+            string tail = buf.Substring(buf.Length - maxCheck);
+            string lowerTail = tail.ToLowerInvariant();
+
+            string[] prefixes = new[] { "<tool_call", "<function=", "```json" };
+            int hold = 0;
+            foreach (string p in prefixes)
+            {
+                int maxPrefix = Math.Min(p.Length - 1, lowerTail.Length);
+                for (int len = maxPrefix; len >= 1; len--)
+                {
+                    if (lowerTail.EndsWith(p.Substring(0, len), StringComparison.Ordinal))
+                    {
+                        if (len > hold) hold = len;
+                        break;
+                    }
+                }
+            }
+
+            // Hold partial line-start JSON tool object e.g. "\n{" or "\n  {\"name"
+            var mJsonTail = Regex.Match(tail, @"(?s)(?:^|\n)\s*(?:```(?:json)?)?\s*\{(?:\s*""(?:n|na|nam|name|t|to|too|tool|f|fu|fun|func|funct|functi|functio|function)?)?$");
+            if (mJsonTail.Success && mJsonTail.Length > hold)
+            {
+                hold = mJsonTail.Length;
+            }
+
+            return Math.Min(hold, buf.Length);
         }
 
         private static void WriteSseChunk(Stream outStream, JavaScriptSerializer ser, string id, long created, string model,

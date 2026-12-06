@@ -54,8 +54,9 @@ $ProxyLog = Join-Path $LogsDir "proxy.log"
 $StopScript = Join-Path $ScriptDir "stop.ps1"
 
 $AgentRoot = Join-Path $ProjectRoot "agent"
-$OpenCodeExe = Join-Path $AgentRoot "bin\opencode.exe"
-$ToolProxyExe = Join-Path $AgentRoot "bin\ollama-tool-proxy.exe"
+$AgentBinDir = Join-Path $AgentRoot "bin"
+$OpenCodeExe = Join-Path $AgentBinDir "opencode.exe"
+$ToolProxyExe = Join-Path $AgentBinDir "ollama-tool-proxy.exe"
 $OpenCodeConfigDir = Join-Path $AgentRoot "config\opencode"
 $WorkspaceMemoryRoot = Join-Path $AgentRoot "workspace_memory"
 $DefaultWorkspaceDir = Join-Path $ProjectRoot "workspace"
@@ -322,13 +323,33 @@ function Get-DiscoveredPortableModels {
 
                 $list.Add([PSCustomObject]@{
                     Tag = $tagFull
+                    BaseTag = $tagFull
                     DisplayName = $tagFull
                     Size = $sizeStr
                     SizeGB = $sizeGB
                     Type = "Library"
                     IsGguf = $false
+                    ThinkMode = $false
                     SourcePath = $mf.FullName
                 })
+
+                if ($tagFull -match "^qwen3(\.5)?:" -and $tagFull -notmatch "coder|-think") {
+                    $thinkTag = "${tagFull}-think"
+                    if (-not $seen.Contains($thinkTag)) {
+                        [void]$seen.Add($thinkTag)
+                        $list.Add([PSCustomObject]@{
+                            Tag = $thinkTag
+                            BaseTag = $tagFull
+                            DisplayName = "$tagFull (Think)"
+                            Size = $sizeStr
+                            SizeGB = $sizeGB
+                            Type = "Library (Think)"
+                            IsGguf = $false
+                            ThinkMode = $true
+                            SourcePath = $mf.FullName
+                        })
+                    }
+                }
             }
         }
     }
@@ -343,11 +364,13 @@ function Get-DiscoveredPortableModels {
             $sizeStr = "$([math]::Round($gf.Length / 1GB, 1)) GB"
             $list.Add([PSCustomObject]@{
                 Tag = $customTag
+                BaseTag = $customTag
                 DisplayName = $gf.Name
                 Size = $sizeStr
                 SizeGB = $sizeGB
                 Type = "Drop-in GGUF"
                 IsGguf = $true
+                ThinkMode = $false
                 SourcePath = $gf.FullName
             })
         }
@@ -408,13 +431,17 @@ if ($ModelTag) {
     if ($match) {
         $SelectedModel = $match
     } else {
+        $isExplicitThink = $ModelTag -match "-think$"
+        $baseExplicit = $ModelTag -replace "-think$", ""
         $SelectedModel = [PSCustomObject]@{
             Tag = $ModelTag
-            DisplayName = $ModelTag
+            BaseTag = $baseExplicit
+            DisplayName = if ($isExplicitThink) { "$baseExplicit (Think)" } else { $ModelTag }
             Size = "Custom"
             SizeGB = 8.0
             Type = "Specified"
             IsGguf = $false
+            ThinkMode = $isExplicitThink
             SourcePath = ""
         }
     }
@@ -429,8 +456,10 @@ if ($ModelTag) {
             $num = $i + 1
             $nameCol = $m.DisplayName.PadRight(28)
             $sizeCol = $m.Size.PadRight(10)
-            $roleHint = if ($m.Tag -match "coder.*7b|7b.*coder") { "[Coding / Fast Agent]" }
-                        elseif ($m.Tag -match "coder|devstral|qwen3\.5|qwen4|qwen3:(8b|14b)") { "[Coding / Hybrid Agent]" }
+            $roleHint = if ($m.ThinkMode) { "[Deep Thinking + Tools]" }
+                        elseif ($m.Tag -match "^qwen3(\.5)?:" -and $m.Tag -notmatch "coder") { "[Coding / Fast (No-Think)]" }
+                        elseif ($m.Tag -match "coder.*7b|7b.*coder") { "[Coding / Fast Agent]" }
+                        elseif ($m.Tag -match "coder|devstral|qwen4") { "[Coding / Hybrid Agent]" }
                         elseif ($m.Tag -match "deepseek") { "[Math / Simple Q&A]" }
                         else { "[$($m.Type)]" }
 
@@ -454,7 +483,7 @@ if ($ModelTag) {
         $defaultIndex = 1
         if ($LaunchTarget -eq "Agent") {
             for ($i = 0; $i -lt $AvailableModels.Count; $i++) {
-                if ($AvailableModels[$i].Tag -match "coder|qwen3\.5|qwen4|14b") {
+                if (-not $AvailableModels[$i].ThinkMode -and $AvailableModels[$i].Tag -match "coder|qwen3\.5|qwen4|14b") {
                     $defaultIndex = $i + 1
                     break
                 }
@@ -633,7 +662,7 @@ try {
 
 # 7. Wait for Ollama Server Health Check
 Write-Host "Waiting for Ollama service..." -NoNewline
-$TimeoutSec = 30
+$TimeoutSec = 60
 $ElapsedSec = 0
 $ServerReady = $false
 
@@ -663,15 +692,16 @@ if (-not $ServerReady) {
 Write-Host " [READY]" -ForegroundColor Green
 
 # 8. Register Drop-in GGUF if Needed
+$RunBaseTag = if ($SelectedModel.BaseTag) { $SelectedModel.BaseTag } else { $SelectedModel.Tag }
 if ($SelectedModel.IsGguf) {
-    Write-Host "Checking drop-in GGUF registration ($($SelectedModel.Tag))..." -NoNewline
+    Write-Host "Checking drop-in GGUF registration ($RunBaseTag)..." -NoNewline
     $existing = (& $RuntimeExe list 2>&1) -join " "
-    if ($existing -notmatch [regex]::Escape($SelectedModel.Tag)) {
+    if ($existing -notmatch [regex]::Escape($RunBaseTag)) {
         Write-Host " [IMPORTING]" -ForegroundColor Yellow
-        $tempModelfile = Join-Path $LogsDir "Modelfile.$($SelectedModel.Tag).tmp"
+        $tempModelfile = Join-Path $LogsDir "Modelfile.$RunBaseTag.tmp"
         $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
         [System.IO.File]::WriteAllText($tempModelfile, "FROM `"$($SelectedModel.SourcePath.Replace('\', '/'))`"`n", $utf8NoBom)
-        & $RuntimeExe create $SelectedModel.Tag -f $tempModelfile
+        & $RuntimeExe create $RunBaseTag -f $tempModelfile
         Remove-Item -Path $tempModelfile -Force -ErrorAction SilentlyContinue
         Write-Host "GGUF registered successfully." -ForegroundColor Green
     } else {
@@ -685,16 +715,24 @@ $OrigUserProfile = $env:USERPROFILE
 
 try {
     if ($LaunchTarget -eq "Chat") {
+        $thinkModeStr = if ($SelectedModel.ThinkMode) { "Think=ON" } elseif ($RunBaseTag -match "^qwen3(\.5)?:" -and $RunBaseTag -notmatch "coder") { "Think=OFF (Fast)" } else { "Default" }
         Write-Host "`n================================================================" -ForegroundColor Cyan
-        Write-Host " PLAIN CHAT CLI (NO HARNESS): $($SelectedModel.Tag) ($ComputedCtx ctx)" -ForegroundColor Green
+        Write-Host " PLAIN CHAT CLI (NO HARNESS): $($SelectedModel.DisplayName) ($ComputedCtx ctx | $thinkModeStr)" -ForegroundColor Green
         Write-Host "   /bye or Ctrl+C : Exit & stop portable server" -ForegroundColor DarkGray
         Write-Host "   /show info      : Inspect model details   | /? : Chat help" -ForegroundColor DarkGray
         Write-Host "================================================================`n" -ForegroundColor Cyan
 
+        $chatArgs = @("run", $RunBaseTag)
+        if ($SelectedModel.ThinkMode) {
+            $chatArgs += "--think=true"
+        } elseif ($RunBaseTag -match "^qwen3(\.5)?:" -and $RunBaseTag -notmatch "coder") {
+            $chatArgs += "--think=false"
+        }
+
         if ($Prompt) {
-            $Prompt | & $RuntimeExe run $SelectedModel.Tag
+            $Prompt | & $RuntimeExe @chatArgs
         } else {
-            & $RuntimeExe run $SelectedModel.Tag
+            & $RuntimeExe @chatArgs
         }
     } else {
         # Start Tool Call Proxy on ProxyPort -> Port
@@ -765,6 +803,26 @@ try {
                 skill = "deny"
                 "automation_*" = "deny"
                 "opencode_*" = "deny"
+                external_directory = [ordered]@{
+                    "*" = "deny"
+                    "$($MemoryDir.Replace('\', '/'))/**" = "allow"
+                    "$($OpenCodeConfigDir.Replace('\', '/'))/**" = "allow"
+                }
+                bash = [ordered]@{
+                    "*" = "allow"
+                    "*format *" = "deny"
+                    "*diskpart*" = "deny"
+                    "*bcdedit*" = "deny"
+                    "*vssadmin*" = "deny"
+                    "*reg delete*" = "deny"
+                    "*schtasks*" = "deny"
+                    "*shutdown*" = "deny"
+                    "*rmdir /s*" = "deny"
+                    "*rd /s*" = "deny"
+                    "*rm -rf /*" = "deny"
+                    "*rm -rf ~*" = "deny"
+                    "*Remove-Item*-Recurse*" = "deny"
+                }
             }
             provider = [ordered]@{
                 ollama = [ordered]@{
@@ -795,6 +853,13 @@ try {
         $env:OPENCODE_CONFIG_DIR = $OpenCodeConfigDir
         $env:OPENCODE_DISABLE_AUTOUPDATE = "1"
         $env:PORTABLE_MEMORY_DIR = $MemoryDir
+        $env:PORTABLE_WORKDIR = $ResolvedTargetDir
+        $QaDbPath = Join-Path $MemoryDir "qa.db"
+        $env:PORTABLE_QA_DB = $QaDbPath
+        $QaDbExe = Join-Path $AgentBinDir "qa-db.exe"
+        if (Test-Path $QaDbExe) {
+            try { $null = & $QaDbExe init --db $QaDbPath 2>$null } catch {}
+        }
         $PortableTmpDir = Join-Path $AgentRoot "tmp"
         if (-not (Test-Path $PortableTmpDir)) { New-Item -ItemType Directory -Path $PortableTmpDir -Force | Out-Null }
         $OrigTemp = $env:TEMP
@@ -802,8 +867,23 @@ try {
         $OrigPath = $env:PATH
         $env:TEMP = $PortableTmpDir
         $env:TMP = $PortableTmpDir
+        $env:NO_PROXY = "127.0.0.1,localhost"
+        $BrowserCandidates = @(
+            "${env:ProgramFiles}\Google\Chrome\Application\chrome.exe",
+            "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+            "${env:LOCALAPPDATA}\Google\Chrome\Application\chrome.exe",
+            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+            "${env:ProgramFiles}\Microsoft\Edge\Application\msedge.exe"
+        )
+        $DetectedBrowser = $BrowserCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if ($DetectedBrowser -and -not $env:AGENT_BROWSER_EXECUTABLE_PATH) {
+            $env:AGENT_BROWSER_EXECUTABLE_PATH = $DetectedBrowser
+        }
         $CacheBinDir = Join-Path $AgentRoot "cache\opencode\bin"
-        if (Test-Path $CacheBinDir) { $env:PATH = "$CacheBinDir;$OrigPath" }
+        $ExtraPaths = @()
+        if (Test-Path $AgentBinDir) { $ExtraPaths += $AgentBinDir }
+        if (Test-Path $CacheBinDir) { $ExtraPaths += $CacheBinDir }
+        if ($ExtraPaths.Count -gt 0) { $env:PATH = ($ExtraPaths -join ";") + ";$OrigPath" }
 
         Write-Host "`n========================================================================" -ForegroundColor Cyan
         Write-Host " PORTABLE AGENTIC CODING WORKSTATION - QUICK REFERENCE" -ForegroundColor Green
@@ -824,6 +904,9 @@ try {
         Write-Host "   /resume         Reload PLAN.md, TASKS.md & NOTES.md to continue" -ForegroundColor Cyan
         Write-Host "   /review         Audit code/diffs for bugs, edge cases & lints" -ForegroundColor Cyan
         Write-Host "   /checkpoint     Save progress & decisions before switching PCs" -ForegroundColor Cyan
+        Write-Host "   /tdd-fullstack  Build full-stack app + API/DB/Browser tests + QA" -ForegroundColor Cyan
+        Write-Host "   /qa             Run dev server + qa-api + browser errors QA loop" -ForegroundColor Cyan
+        Write-Host "   /browse         Fast ARIA @eN browser interactions & log capture" -ForegroundColor Cyan
         Write-Host ""
         Write-Host " OPENCODE BUILT-INS & CAPABILITIES:" -ForegroundColor Yellow
         Write-Host "   /models   Switch model       /sessions  Browse/resume past chats" -ForegroundColor Gray

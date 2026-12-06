@@ -33,9 +33,10 @@ Running `SETUP.bat` creates the complete portable runtime tree inside the cloned
 1. **`runtime/`** — Portable `ollama.exe` + CUDA/CUBLAS libraries (`ollama-windows-amd64.zip` from `ollama/ollama` latest release).
 2. **`agent/bin/opencode.exe`** — OpenCode CLI (`opencode-windows-x64-baseline.zip` from `anomalyco/opencode` latest release).
 3. **`agent/cache/opencode/bin/rg.exe`** — Offline `ripgrep` binary (`BurntSushi/ripgrep` latest release) so file search works without internet. (`opencode-pty.exe` self-extracts offline from `opencode.exe` on first shell call.)
-4. **`agent/bin/ollama-tool-proxy.exe`** — Compiled natively on your machine from `scripts/src/OllamaToolProxy.cs`.
-5. **`agent/config/opencode/opencode.json` & `ACTIVE_WORKSPACE.md`** — Isolated OpenCode agent configuration templates.
-6. **`models/` (`blobs/`, `manifests/`, `manifests-v2/`, `imports/`)** — Model storage plus drop-in `.gguf` import directory.
+4. **`agent/bin/ollama-tool-proxy.exe`, `qa-kit.exe` (`safe-shell.exe`, `qa-env.exe`, `qa-api.exe`, `qa-db.exe`), & `portable-mcp.exe`** — Compiled natively on your machine from C# source in `scripts/src/`.
+5. **`agent/bin/agent-browser.exe` & `sqlite3.exe`** — Standalone headless browser QA binary and SQLite CLI for per-project test credentials, fixtures, API suites, and QA run tracking.
+6. **`agent/config/opencode/opencode.json` & `ACTIVE_WORKSPACE.md`** — Isolated OpenCode agent configuration templates with workspace-locked permissions.
+7. **`models/` (`blobs/`, `manifests/`, `manifests-v2/`, `imports/`)** — Model storage plus drop-in `.gguf` import directory.
 
 ---
 
@@ -91,7 +92,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\prepare-model.ps1 
 | **`RUN_AGENT_USB.bat`** | USB / External | Same full **Agentic Coding Mode**, explicitly flagged for removable media sessions. |
 | **`RUN_LOCAL.bat`** | Local SSD | **Plain Chat Mode** (`ollama run` direct CLI, no OpenCode harness) — fastest startup for math, architecture Q&A, or `deepseek-r1` reasoning. |
 | **`RUN_FROM_USB.bat`** | USB / External | Same **Plain Chat Mode** configured for USB/portable usage. |
-| **`CHECK.bat`** | Diagnostic | Runs the 7-point audit (`scripts/check.ps1`): writability, runtime & CUDA DLLs, blob/manifest SHA/size integrity, ports `11435`/`11436`/`11434`, OpenCode harness helpers, and host hardware audit. |
+| **`CHECK.bat`** | Diagnostic | Runs the 7-point audit (`scripts/check.ps1`): writability, runtime & CUDA DLLs, blob/manifest SHA/size integrity, ports `11435`/`11436`/`11434`, OpenCode/browser helpers, and host hardware audit. |
 | **`STOP.bat`** | Cleanup | Safely terminates only the PIDs/processes belonging to this portable folder without touching any host Ollama service. |
 
 ### Inside Agentic Coding Mode (OpenCode Controls & Commands)
@@ -108,8 +109,24 @@ Once OpenCode opens in its dedicated window:
 - **`/resume`** — Reloads `PLAN.md`, `TASKS.md`, `NOTES.md`, and workspace status so work continues seamlessly across sessions or PCs.
 - **`/review`** — Audits workspace files or diffs for bugs, edge cases, Windows path quirks, and test failures.
 - **`/checkpoint`** — Saves current `[x]`/`[/]`/`[ ]` progress, notes, and decisions to portable memory before unplugging or switching machines.
+- **`/browse <task>`** — Runs fast ARIA `@eN` snapshot + `batch` form filling/verification using `agent-browser` cleanly via `shell`.
+- **`/qa <goal>`** — Runs the full local QA & self-heal loop: starts dev server via `qa-env`, tests REST endpoints via `qa-api` + `qa.db`, drives interactive UI checks via `agent-browser`, captures console/network/server logs, patches bugs, and re-verifies `0` errors.
+- **`/tdd-fullstack <spec>`** — Scaffolds a full-stack app + unit/API tests, seeds per-project dev credentials & fixtures in `qa.db`, then executes `/qa` end-to-end.
 
-Built-in OpenCode commands also available: `/models` (switch local model mid-session), `/sessions`, `/compact`, `/new`, `/help`.
+Built-in OpenCode commands also available: `/models` (switch local model mid-session, including toggling between `qwen3.5:9b` Fast and `qwen3.5:9b (Think)` with zero weight reload), `/sessions`, `/compact`, `/new`, `/help`.
+
+---
+
+## Sandboxed Full-Stack QA, SQLite Test Data & Browser Automation
+
+1. **Workspace Sandbox & Destructive-Command Guard (`opencode.json` + `safe-shell.exe`):**
+   - Writes and file edits are locked strictly inside the active workspace (`PORTABLE_WORKDIR`) and its portable memory folder (`PORTABLE_MEMORY_DIR`).
+   - Host files outside the workspace remain **read-only** (`safe-shell read-external`, `safe-shell find-external`) and must be explicitly imported into the workspace (`safe-shell copy-in`) before modification.
+   - Destructive system commands (`rm -rf /`, `del /s` outside workspace, `format`, `diskpart`, `shutdown`, registry deletes, etc.) are denied in both `opencode.json` and `safe-shell.exe`.
+2. **Non-Blocking Dev Server Control (`qa-env.exe`):** Starts local servers in the background with TCP/HTTP health polling (`qa-env start`), filters Python/Node/server errors (`qa-env logs --errors-only`), and cleanly kills process trees (`qa-env stop` / `STOP.bat`).
+3. **Per-Project SQLite QA Database (`qa-db.exe` + `sqlite3.exe`):** Stores per-workspace dev test accounts, form fixtures, saved REST API test cases, Bearer tokens, and QA run reports in `PORTABLE_MEMORY_DIR\qa.db`.
+4. **REST Endpoint Test Runner (`qa-api.exe`):** Executes individual calls (`qa-api call`) or full saved suites (`qa-api suite`) with `--login-role` / `--role` / `--save-token-role` / `--body-b64` and `NO_PROXY=127.0.0.1,localhost`.
+5. **Fast Headless Browser QA (`agent-browser v0.45.0`):** Uses compact interactive **ARIA snapshots (`snapshot -i` -> `@e1`, `@e2`)**, **JSON `batch` actions**, uncaught JS **`errors`**, **`console` logs**, and failed **`network requests --status 400-599`** (~4x fewer tokens than Playwright MCP). Automatically pauses on human-gated CAPTCHAs or third-party anti-bot walls.
 
 ---
 
@@ -146,8 +163,8 @@ Built-in OpenCode commands also available: `/models` (switch local model mid-ses
 ```
 
 ### Detailed Engineering Capabilities
-1. **7-Tool Focused Agent Surface (`OllamaToolProxy.cs`):** Strips unneeded MCP/web/subagent schemas (`webfetch`, `websearch`, `execute`, `subagent`, `skill` denied offline) and forwards only `read`, `write`, `edit`, `glob`, `grep`, `shell`, and `question`, dramatically reducing token overhead and hallucinated tool names on compact models.
-2. **Non-Tool Thinking Bypass:** When OpenCode sends auxiliary utility requests with no tools attached (e.g., conversation title generation), the proxy sets `think: false` and `reasoning_effort: "none"` so lightweight bookkeeping returns in ~2 seconds instead of minutes of hidden `<think>` generation.
+1. **7-Tool Focused Agent Surface & Live SSE Streaming (`OllamaToolProxy.cs`):** Strips unneeded MCP/web/subagent schemas and forwards only `read`, `write`, `edit`, `glob`, `grep`, `shell`, and `question`, while streaming both `reasoning_content` thinking tokens and answer tokens live (`EmitLiveDelta`) with sliding-prefix `<tool_call>` normalization.
+2. **Dual Fast / Think Profiles (`qwen3.5:9b` vs `qwen3.5:9b (Think)`):** Routes `-think` requests to the exact same loaded Ollama weights (`0` extra VRAM/disk) using Qwen3.5's thinking-safe sampler (`temp=0.6`, `top_p=0.95`), suppresses background session-title thinking loops (`IsBackgroundUtilityPrompt`), and keeps the standard `qwen3.5:9b` profile in fast non-thinking mode (`reasoning_effort: "none"`, `temp=0.25`).
 3. **Rolling Tool-Output Pruning:** Keeps the latest 6 tool call responses intact while summarizing oversized older outputs (>1,200 chars), preserving prompt prefix KV cache hits and keeping long multi-step debugging sessions responsive.
 4. **KV Cache Quantization & Warm Residency:** Forces Flash Attention (`OLLAMA_FLASH_ATTENTION=1`), 8-bit quantized KV cache (`OLLAMA_KV_CACHE_TYPE=q8_0`), and indefinite residency (`OLLAMA_KEEP_ALIVE=-1`) while isolating temporary files and OpenCode SQLite state (`agent\data\`, `agent\tmp\`, `agent\home\`) strictly inside the folder.
 5. **Startup `REPO_MAP.md` Indexing:** Scans the target workspace before OpenCode starts and writes a compact map of files, classes, functions, and top-level exports into `PORTABLE_MEMORY_DIR\REPO_MAP.md` (ignoring `node_modules`, `.git`, `dist`, `.venv`, `__pycache__`, etc.) so the agent knows where symbols live on turn 1 without burning dozens of exploratory tool calls.
@@ -196,10 +213,11 @@ Portable-Agentic-Dev-Kit/
 ├── RUN_FROM_USB.bat               # [Git] Plain Ollama Chat Mode (USB / Portable)
 ├── CHECK.bat                      # [Git] 7-point diagnostic & integrity checker
 ├── STOP.bat                       # [Git] Clean isolated process shutdown
+├── MCP_SERVER.bat                 # [Git] Stdio JSON-RPC 2.0 MCP Server portal
 ├── .gitignore                     # [Git] Excludes runtimes, models, caches, DBs & logs
 ├── README.md / README.txt         # [Git] Full documentation & quick reference
 ├── scripts/
-│   ├── setup.ps1                  # [Git] Creates tree, downloads tools, builds proxy
+│   ├── setup.ps1                  # [Git] Creates tree, downloads tools, builds binaries
 │   ├── launcher.ps1               # [Git] Orchestration, repo map, hardware scaling, UI
 │   ├── model-catalog.ps1          # [Git] Top-10 catalog & resumable HF/Ollama downloader
 │   ├── hardware-check.ps1         # [Git] CPU / RAM / NVIDIA VRAM probe
@@ -209,26 +227,59 @@ Portable-Agentic-Dev-Kit/
 │   ├── test-inference.ps1         # [Git] Headless Ollama latency & token smoke test
 │   ├── download-models.ps1        # [Git] Alternate headless pull helper
 │   ├── download-to-downloads.ps1  # [Git] Math/Reasoning GGUF downloader helper
-│   └── src/OllamaToolProxy.cs     # [Git] Offline OpenAI <-> Ollama proxy source
+│   └── src/
+│       ├── OllamaToolProxy.cs     # [Git] Offline OpenAI <-> Ollama proxy source
+│       ├── PortableQaKit.cs       # [Git] safe-shell, qa-env, qa-api, qa-db source
+│       └── PortableMcpServer.cs   # [Git] Stdio JSON-RPC 2.0 MCP server source
 ├── agent/
 │   ├── config/opencode/
-│   │   ├── AGENTS.md              # [Git] Agent discipline, tool & memory rules
-│   │   ├── commands/*.md          # [Git] /plan-task, /debug, /resume, /review, /checkpoint
+│   │   ├── AGENTS.md              # [Git] Agent discipline, sandbox & memory rules
+│   │   ├── commands/*.md          # [Git] /plan-task, /debug, /resume, /review, /checkpoint, /browse, /qa, /tdd-fullstack
 │   │   ├── opencode.json          # [Generated] Portable provider & permission config
 │   │   └── ACTIVE_WORKSPACE.md    # [Generated] Active workspace & memory pointer
-│   ├── bin/                       # [Generated] opencode.exe, ollama-tool-proxy.exe
+│   ├── bin/                       # [Generated] opencode.exe, agent-browser.exe, sqlite3.exe, safe-shell/qa-*/portable-mcp/proxy
 │   ├── cache/                     # [Generated] rg.exe, opencode-pty.exe cache
 │   ├── data/ home/ state/ tmp/    # [Generated] Strictly isolated OpenCode runtime files
-│   └── workspace_memory/          # [Generated] Per-repo REPO_MAP/PLAN/TASKS/NOTES
+│   └── workspace_memory/          # [Generated] Per-repo REPO_MAP/PLAN/TASKS/NOTES + qa.db
 ├── runtime/                       # [Generated] Portable ollama.exe + CUDA/ROCm DLLs
 ├── models/                        # [Generated] Downloaded blobs & manifests + imports/
 ├── workspace/                     # [Generated] Default sandbox folder for agent projects
-└── logs/                          # [Generated] Server, proxy & diagnostic logs
+└── logs/                          # [Generated] Server, proxy, MCP & diagnostic logs
 ```
 
 ---
 
-## Headless & Automation Usage
+## On-Demand MCP Server Portal (`portable-mcp.exe`)
+
+External orchestrators (Antigravity, Claude Code/Desktop, Cursor, or custom multi-agent systems) can connect to this kit over **stdio JSON-RPC 2.0 MCP** via **`MCP_SERVER.bat`** (or directly `agent\bin\portable-mcp.exe`):
+
+```json
+{
+  "mcpServers": {
+    "portable-agentic-dev-kit": {
+      "command": "C:\\path\\to\\Portable_Ollama\\MCP_SERVER.bat"
+    }
+  }
+}
+```
+
+### Exposed MCP Tools (`tools/list`)
+| Tool | Kind | Purpose |
+| :--- | :---: | :--- |
+| **`portable_status`** | Surgical | Check binaries, Ollama/Proxy ports (`11435`/`11436`), available models, browser binary, & workspace `qa.db`/`qa-env`. |
+| **`read_external`** | Surgical | Read-only bounded view of any host file outside a workspace. |
+| **`find_external`** | Surgical | Read-only glob file search across host directories. |
+| **`copy_to_workspace`** | Surgical | Safely copy an external file inside a workspace (rejects path traversal). |
+| **`run_safe_command`** | Surgical | Run cmd/PowerShell locked to `workspace` with destructive-command & external-write bans. |
+| **`qa_env_control`** | QA | Start/status/logs/stop background dev servers scoped to a workspace. |
+| **`qa_api_call` / `qa_api_suite`** | QA | Run single REST checks or full SQLite suites with `qa.db` auth tokens & status/body assertions. |
+| **`qa_db_op`** | QA | Initialize and query per-project test accounts, fixtures, API cases, and QA runs in `qa.db`. |
+| **`qa_browser_cmd`** | QA | Drive headless Chrome/Edge via `agent-browser.exe` (`open`, `snapshot`, `fill`, `click`, `eval`, `errors`, `console`, `network`). |
+| **`run_agent_task`** | Agentic | Delegate an autonomous coding, testing, `/qa`, or bug-fixing task (`goal`, `workspace`, `model`, `context_files`, `timeout_sec`) and receive structured output + `changed_files`. |
+
+---
+
+## Headless CLI Automation Usage
 
 Because `scripts/launcher.ps1` supports non-interactive parameters, you can embed this kit as an offline local coding worker inside larger automation pipelines:
 ```powershell

@@ -227,6 +227,7 @@ if ($DefaultPortConns) {
 LogMsg "`n[6/7] Checking Offline OpenCode Agentic Harness..." "Yellow"
 $OpenCodeExe = Join-Path $ProjectRoot "agent\bin\opencode.exe"
 $ProxyExe = Join-Path $ProjectRoot "agent\bin\ollama-tool-proxy.exe"
+$AgentBrowserExe = Join-Path $ProjectRoot "agent\bin\agent-browser.exe"
 $AgentsMd = Join-Path $ProjectRoot "agent\config\opencode\AGENTS.md"
 $CmdDir = Join-Path $ProjectRoot "agent\config\opencode\commands"
 $PtyCache = Join-Path $ProjectRoot "agent\cache\opencode\bin\opencode-pty"
@@ -245,6 +246,23 @@ if (Test-Path $ProxyExe) {
 } else {
     LogMsg "  [FAIL] Missing agent\bin\ollama-tool-proxy.exe" "Red"
     $AllChecksPassed = $false
+}
+
+if (Test-Path $AgentBrowserExe) {
+    $abVer = (& $AgentBrowserExe --version 2>&1) -join " "
+    LogMsg "  [PASS] Fast Browser Agent ready ($abVer)" "Green"
+} else {
+    LogMsg "  [WARN] Optional browser binary missing (agent\bin\agent-browser.exe). Re-run SETUP.bat to fetch." "DarkYellow"
+}
+
+$SqliteExe = Join-Path $ProjectRoot "agent\bin\sqlite3.exe"
+$QaEnvExe = Join-Path $ProjectRoot "agent\bin\qa-env.exe"
+$McpExe = Join-Path $ProjectRoot "agent\bin\portable-mcp.exe"
+if ((Test-Path $SqliteExe) -and (Test-Path $QaEnvExe) -and (Test-Path $McpExe)) {
+    $sqVer = (& $SqliteExe --version 2>&1) -join " "
+    LogMsg "  [PASS] QA + MCP Runtime ready (safe-shell, qa-env, qa-api, qa-db, portable-mcp + SQLite $sqVer)" "Green"
+} else {
+    LogMsg "  [WARN] QA/MCP binaries missing (sqlite3.exe / qa-env.exe / portable-mcp.exe). Run SETUP.bat to build." "DarkYellow"
 }
 
 if (Test-Path $AgentsMd) {

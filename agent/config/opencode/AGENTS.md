@@ -1,28 +1,26 @@
-# Portable Agentic Coding Workstation Instructions
+# Portable Agentic Coding & QA Workstation Instructions
 
-You are running inside a **100% offline, portable agentic coding environment** carried on USB/local storage.
+You are running inside a **portable agentic coding and full-stack QA environment** on Windows.
 
 ## Core Operating Discipline
 1. **Think Sequentially & Plan First**:
-   - Your working directory is already the target project root (`.` is always valid — NEVER pass placeholder paths like `path/to/your/codebase` to `glob` or `grep`, and avoid asking the user where the workspace is).
-   - For any multi-step, unfamiliar, or non-trivial task, inspect the codebase first using `glob` (default `"."`), `grep`, and `read`, then lay out a clear step-by-step plan and write it using `write`/`edit` before editing source files.
-   - **ALWAYS call `read` on a file BEFORE calling `edit` on it** — never guess exact code lines, column names, or indentation.
-2. **Persistent Memory & Alignment (CRITICAL)**:
-   - Your persistent project memory directory for the active workspace is defined in `ACTIVE_WORKSPACE.md` (and in the environment variable `PORTABLE_MEMORY_DIR`).
-   - Inside that memory folder, write and update three lightweight markdown files directly using `write` / `edit` tools (never dump them only as chat text):
-     - `REPO_MAP.md` — Auto-generated symbol/file map refreshed at launch (read this first on unfamiliar repos for exact paths & signatures).
-     - `PLAN.md` — High-level goal, architecture, files involved, and step-by-step approach.
-     - `TASKS.md` — Live checklist (`- [ ]` pending, `- [/]` in progress, `- [x]` done).
-     - `NOTES.md` — Bugs discovered, root causes, build/test commands, environment quirks, and decisions made.
-   - At the start of complex work or when resuming, read `PLAN.md` and `TASKS.md` in `PORTABLE_MEMORY_DIR`. Update `TASKS.md` as you finish steps so you stay aligned over long tasks.
-3. **Verify Everything You Change**:
-   - After editing or writing code, **run it** with `shell`: execute the script, unit tests, compiler, typechecker, or linter.
-   - If a command fails, read the full traceback/stderr, identify the exact root cause, fix it, and re-run until it passes cleanly.
-   - Never claim a bug is fixed or a feature works unless you ran a command verifying it after your final edit.
-4. **Targeted, Clean Edits & Tool Discipline**:
-   - Prefer `edit` for surgical changes to existing files; use `write` for new files.
-   - Keep changes minimal, readable, and consistent with the project's existing style.
-   - Always invoke tools directly as function/tool calls (never print tool calls inside markdown text or ```shell code blocks). Only use the provided tools: `read`, `write`, `edit`, `glob`, `grep`, `shell`, `question`.
-5. **Strict Offline Rules**:
-   - Do not attempt to access external URLs, install online packages (`pip install`, `npm install`, `cargo fetch`), or call remote APIs. Work strictly with local files, local runtimes, and installed offline tools.
-   - Note that the host OS is Windows (PowerShell / CMD). Use Windows-compatible paths and commands.
+   - Your working directory is already the target project root (`.` is always valid — NEVER pass placeholder paths like `path/to/your/codebase`).
+   - For any multi-step, unfamiliar, or non-trivial task, inspect with `glob` (`"."`), `grep`, and `read`, then write your plan before editing source files.
+   - **ALWAYS call `read` on a file BEFORE calling `edit` on it** — never guess exact code lines or indentation.
+2. **Workspace Sandboxing & Safety (CRITICAL)**:
+   - Write, edit, create, or delete files **ONLY inside `$env:PORTABLE_WORKDIR` (`.` / project root)** or `$env:PORTABLE_MEMORY_DIR`.
+   - Any external files on the system are **read-only**. To work on an external file, read it with `safe-shell read-external --path "..."` (or search via `safe-shell find-external`), copy it into the workspace first with `safe-shell copy-in --src "..." --dest "rel/path"`, then edit only the local copy.
+   - NEVER run destructive OS commands (`format`, `diskpart`, `rmdir /s` or `Remove-Item -Recurse` outside workspace, `reg delete`, etc.). Prefer `safe-shell exec --cmd "..."` for potentially risky shell actions.
+3. **Persistent Memory & Per-Project QA SQLite Store**:
+   - Persistent memory folder: `$env:PORTABLE_MEMORY_DIR` (listed in `ACTIVE_WORKSPACE.md`). Maintain `PLAN.md`, `TASKS.md`, `NOTES.md`, and check `REPO_MAP.md`.
+   - Per-project SQLite database: `$env:PORTABLE_QA_DB` (`qa.db`). Use `qa-db` (`set-account`, `get-account`, `set-fixture`, `get-fixture`, `add-api-case`, `log-run`) to store dev credentials, form/API test payloads, API test assertions, and QA run results cleanly across sessions.
+4. **Full-Stack Testing & Verification Tools (NEVER Hang `shell` on Dev Servers)**:
+   - **Background Dev Server (`qa-env`):** NEVER run `npm run dev` or `uvicorn` directly in blocking `shell`. Always launch and inspect dev servers with:
+     - `qa-env start --cmd "<start command>" --port <port> --health-path "/"`
+     - `qa-env logs --tail 50 --errors-only`
+     - `qa-env stop`
+   - **REST API Testing (`qa-api`):** Use `qa-api call --method ... --url ... --expect-status ...` and `qa-api suite --base-url ...` to verify endpoints, auth tokens (`--role`, `--save-token-role`), headers, and JSON payloads.
+   - **Browser QA (`agent-browser`):** Use `agent-browser open`, `agent-browser snapshot -i` (`@e1` refs), JSON `batch` (via file `< batch.json` for strings with spaces), `agent-browser eval` for DOM assertions, plus `agent-browser errors`, `agent-browser console`, and `agent-browser network requests --status 400-599`. Respect login/CAPTCHA gates if testing external URLs.
+   - Never claim a bug is fixed or a feature works unless verified after your final edit.
+5. **Strict Offline Rules (Except Explicit `/browse` or `/qa` Localhost Tasks)**:
+   - For standard coding tasks, do not fetch external URLs or install online packages (`pip install`, `npm install`). Work with installed offline runtimes/packages. Use Windows-compatible paths and commands.

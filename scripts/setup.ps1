@@ -20,6 +20,10 @@ $AgentBinDir = Join-Path $AgentRoot "bin"
 $OpenCodeExe = Join-Path $AgentBinDir "opencode.exe"
 $ProxySrc = Join-Path $ScriptDir "src\OllamaToolProxy.cs"
 $ProxyExe = Join-Path $AgentBinDir "ollama-tool-proxy.exe"
+$AgentBrowserExe = Join-Path $AgentBinDir "agent-browser.exe"
+$SqliteExe = Join-Path $AgentBinDir "sqlite3.exe"
+$QaSrc = Join-Path $ScriptDir "src\PortableQaKit.cs"
+$QaKitExe = Join-Path $AgentBinDir "qa-kit.exe"
 $CacheBinDir = Join-Path $AgentRoot "cache\opencode\bin"
 $RgExe = Join-Path $CacheBinDir "rg.exe"
 $OpenCodeConfigDir = Join-Path $AgentRoot "config\opencode"
@@ -130,8 +134,41 @@ if (-not (Test-Path $RgExe) -or $UpdateRuntimes) {
     Write-Host "  [SKIP] agent\cache\opencode\bin\rg.exe already present." -ForegroundColor DarkGreen
 }
 
-# 4. Compile Offline Tool-Call Proxy (from C# source using Windows built-in .NET 4.0)
-Write-Host "`n[4/6] Compiling Offline Tool-Call Proxy..." -ForegroundColor Yellow
+if (-not (Test-Path $AgentBrowserExe) -or $UpdateRuntimes) {
+    $abInfo = Get-GitHubReleaseAssetUrl -Repo "vercel-labs/agent-browser" -AssetRegex "^agent-browser-win32-x64\.exe$" -FallbackUrl "https://github.com/vercel-labs/agent-browser/releases/latest/download/agent-browser-win32-x64.exe"
+    Write-Host "  Downloading agent-browser $($abInfo.Tag)..." -ForegroundColor Cyan
+    Invoke-ResumableDownload -Url $abInfo.Url -DestPath $AgentBrowserExe
+    Write-Host "  [OK] agent-browser ready ($(& $AgentBrowserExe --version 2>&1))." -ForegroundColor Green
+} else {
+    Write-Host "  [SKIP] agent\bin\agent-browser.exe already present." -ForegroundColor DarkGreen
+}
+
+if (-not (Test-Path $SqliteExe) -or $UpdateRuntimes) {
+    $sqUrl = "https://www.sqlite.org/2026/sqlite-tools-win-x64-3540100.zip"
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+        $dlHtml = (Invoke-WebRequest -Uri "https://www.sqlite.org/download.html" -UseBasicParsing -TimeoutSec 12).Content
+        if ($dlHtml -match "(\d{4}/sqlite-tools-win-x64-\d+\.zip)") {
+            $sqUrl = "https://www.sqlite.org/" + $Matches[1]
+        }
+    } catch {}
+    $sqZip = Join-Path $TmpDir "sqlite-tools.zip"
+    $sqExtract = Join-Path $TmpDir "sqlite_extract"
+    if (Test-Path $sqExtract) { Remove-Item $sqExtract -Recurse -Force }
+    Write-Host "  Downloading SQLite CLI tools..." -ForegroundColor Cyan
+    Invoke-ResumableDownload -Url $sqUrl -DestPath $sqZip
+    Expand-Archive -Path $sqZip -DestinationPath $sqExtract -Force
+    $foundSq = Get-ChildItem -Path $sqExtract -Filter "sqlite3.exe" -Recurse -File | Select-Object -First 1
+    if (-not $foundSq) { throw "sqlite3.exe not found inside archive." }
+    Copy-Item -Path $foundSq.FullName -Destination $SqliteExe -Force
+    Remove-Item $sqZip, $sqExtract -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "  [OK] SQLite CLI ready ($(& $SqliteExe --version 2>&1))." -ForegroundColor Green
+} else {
+    Write-Host "  [SKIP] agent\bin\sqlite3.exe already present." -ForegroundColor DarkGreen
+}
+
+# 4. Compile Offline Tool-Call Proxy + QA Toolkit (from C# source using Windows built-in .NET 4.0)
+Write-Host "`n[4/6] Compiling Offline Tool Proxy & QA Toolkit..." -ForegroundColor Yellow
 if (-not (Test-Path $ProxySrc)) { throw "Missing C# source: $ProxySrc" }
 $cscCandidates = @(
     "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
@@ -144,6 +181,27 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path $ProxyExe)) {
     throw "Failed to compile OllamaToolProxy.cs (exit $LASTEXITCODE)"
 }
 Write-Host "  [OK] Built agent\bin\ollama-tool-proxy.exe cleanly." -ForegroundColor Green
+
+if (Test-Path $QaSrc) {
+    & $cscExe /nologo /target:exe "/out:$QaKitExe" /r:System.Web.Extensions.dll $QaSrc
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $QaKitExe)) {
+        throw "Failed to compile PortableQaKit.cs (exit $LASTEXITCODE)"
+    }
+    foreach ($alias in @("safe-shell.exe", "qa-env.exe", "qa-api.exe", "qa-db.exe")) {
+        Copy-Item -Path $QaKitExe -Destination (Join-Path $AgentBinDir $alias) -Force
+    }
+    Write-Host "  [OK] Built QA tools: safe-shell.exe, qa-env.exe, qa-api.exe, qa-db.exe." -ForegroundColor Green
+}
+
+$McpSrc = Join-Path $PSScriptRoot "src\PortableMcpServer.cs"
+$McpExe = Join-Path $AgentBinDir "portable-mcp.exe"
+if (Test-Path $McpSrc) {
+    & $cscExe /nologo /target:exe "/out:$McpExe" /r:System.Web.Extensions.dll $McpSrc
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $McpExe)) {
+        throw "Failed to compile PortableMcpServer.cs (exit $LASTEXITCODE)"
+    }
+    Write-Host "  [OK] Built MCP server: agent\bin\portable-mcp.exe." -ForegroundColor Green
+}
 
 # 5. Initialize Default Portable Configs
 Write-Host "`n[5/6] Initializing default OpenCode portable configs..." -ForegroundColor Yellow
