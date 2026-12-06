@@ -307,10 +307,10 @@ namespace PortableQaKit
                 @"(?i)\bwmic\b.*\bdelete\b",
                 @"(?i)\bsc(?:\.exe)?\s+delete\b",
                 @"(?i)\bpowershell(?:\.exe)?\b[^\r\n]*\s-(?:enc|encodedcommand)\b",
-                @"(?i)\brm\s+-[a-z]*[rf][a-z]*\s+(?:/|~|\*|[a-z]:\\|\.\.)",
-                @"(?i)\b(?:rmdir|rd)\s+/s\b[^\r\n]*(?:\\|\.\.|[a-z]:)",
-                @"(?i)\bdel\s+/(?:f|s|q)[^\r\n]*(?:[a-z]:\\|\.\.)",
-                @"(?i)\bremove-item\b[^\r\n]*(?:\.\.|[a-z]:\\|\$env:|\$home|~)",
+                @"(?i)\brm\s+-[a-z]*[rf][a-z]*\s+(?:/|~|\*|[a-z]:[/\\]|\.\.)",
+                @"(?i)\b(?:rmdir|rd)\s+/s\b[^\r\n]*(?:[/\\]|\.\.|[a-z]:)",
+                @"(?i)\bdel\s+/(?:f|s|q)[^\r\n]*(?:[a-z]:[/\\]|\.\.)",
+                @"(?i)\bremove-item\b[^\r\n]*(?:\.\.|[a-z]:[/\\]|\$env:|\$home|~)",
                 @"(?i)\b(?:erase|cleanmgr|sfc|chkdsk)\b"
             };
 
@@ -325,10 +325,10 @@ namespace PortableQaKit
 
             // Detect explicit absolute Windows drive targets in destructive/write operations pointing outside workdir
             var writeCmdMatch = Regex.Match(cmd, @"(?i)\b(del|erase|rmdir|rd|move|ren|rename|copy|xcopy|robocopy|remove-item|move-item|copy-item|set-content|add-content|out-file|new-item)\b");
-            bool hasRedirect = Regex.IsMatch(cmd, @"(?:^|[^0-9])>>?\s*(?:[""']?([a-zA-Z]:\\[^""'\s]+)|(\.\.))");
+            bool hasRedirect = Regex.IsMatch(cmd, @"(?:^|[^0-9])>>?\s*(?:[""']?([a-zA-Z]:[/\\][^""'\s]+)|(\.\.))");
             if (hasRedirect)
             {
-                foreach (Match m in Regex.Matches(cmd, @"(?:^|[^0-9])>>?\s*[""']?([a-zA-Z]:\\[^""'\s]+|\.\.[^""'\s]*)"))
+                foreach (Match m in Regex.Matches(cmd, @"(?:^|[^0-9])>>?\s*[""']?([a-zA-Z]:[/\\][^""'\s]+|\.\.[^""'\s]*)"))
                 {
                     string tgt = m.Groups[1].Value;
                     string resolved = Path.IsPathRooted(tgt) ? Path.GetFullPath(tgt) : Path.GetFullPath(Path.Combine(workdir, tgt));
@@ -347,7 +347,7 @@ namespace PortableQaKit
                     reason = "Blocked parent-directory traversal (..) in file-mutating command.";
                     return false;
                 }
-                foreach (Match dm in Regex.Matches(cmd, @"[a-zA-Z]:\\[^""'\s;|&>]+"))
+                foreach (Match dm in Regex.Matches(cmd, @"[a-zA-Z]:[/\\][^""'\s;|&>]+"))
                 {
                     string resolved = Path.GetFullPath(dm.Value);
                     string memDir = Environment.GetEnvironmentVariable("PORTABLE_MEMORY_DIR") ?? "";
@@ -560,6 +560,8 @@ namespace PortableQaKit
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            psi.EnvironmentVariables["NO_PROXY"] = "127.0.0.1,localhost";
+            psi.EnvironmentVariables["PORTABLE_WORKDIR"] = workdir;
 
             var proc = Process.Start(psi);
             if (proc == null) throw new Exception("Failed to spawn dev server process");
@@ -840,6 +842,11 @@ namespace PortableQaKit
                     }
                 }
                 catch { }
+                if (string.IsNullOrEmpty(tok) && respHeaders.ContainsKey("Set-Cookie") && !string.IsNullOrEmpty(respHeaders["Set-Cookie"]))
+                {
+                    string sc = respHeaders["Set-Cookie"].Split(';')[0].Trim();
+                    if (!string.IsNullOrEmpty(sc)) tok = "Cookie: " + sc;
+                }
                 if (!string.IsNullOrEmpty(tok) && !string.IsNullOrEmpty(dbPath))
                 {
                     QaDbTool.SaveTokenForRole(dbPath, saveTokenRole, tok);

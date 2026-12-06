@@ -43,10 +43,10 @@ A. FULL AGENTIC CODING WORKSTATION (OPENCODE HARNESS)
 
 B. ON-DEMAND MCP SERVER PORTAL (STDIO JSON-RPC 2.0)
    Point any external AI agent or MCP client to "MCP_SERVER.bat" (wraps
-   agent\bin\portable-mcp.exe). Exposes 11 surgical & agentic tools:
-   portable_status, read_external, find_external, copy_to_workspace,
-   run_safe_command, qa_env_control, qa_api_call, qa_api_suite, qa_db_op,
-   qa_browser_cmd, and run_agent_task.
+   agent\bin\portable-mcp.exe). Exposes 12 surgical & agentic tools:
+   portable_status, portable_stop, read_external, find_external,
+   copy_to_workspace, run_safe_command, qa_env_control, qa_api_call,
+   qa_api_suite, qa_db_op, qa_browser_cmd, and run_agent_task.
 
 C. PLAIN CHAT CLI (NO HARNESS)
    Fast interactive prompt/Q&A directly with Ollama (best for math/reasoning):

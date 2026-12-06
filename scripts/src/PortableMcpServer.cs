@@ -735,10 +735,16 @@ namespace PortableMcp
                             { "goal", Prop("string", "Clear task instructions or /qa /tdd-fullstack workflow goal.") },
                             { "model", Prop("string", "Ollama model tag (default 'qwen3.5:9b', e.g. 'qwen3.5:9b-think', 'qwen3-coder-next:q4_K_M').") },
                             { "context_files", ArrayProp("Optional external or workspace file paths for read-only context reference.") },
-                            { "timeout_sec", Prop("integer", "Hard timeout in seconds (default 300, max 1800).") }
+                            { "timeout_sec", Prop("integer", "Hard timeout in seconds (default 300, max 1800).") },
+                            { "keep_warm", Prop("boolean", "Keep warm Ollama/Proxy and active qa-env servers alive across calls for faster chained workflows (default true).") }
                         },
                         new[] { "workspace", "goal" }
                     )
+                ),
+                ToolDef(
+                    "portable_stop",
+                    "Cleanly stop portable Ollama (11435), Tool Proxy (11436), any tracked qa-env dev servers, and lingering agent-browser processes inside this kit without affecting host services.",
+                    MakeSchema(new Dictionary<string, object>(), null)
                 )
             };
 
@@ -777,6 +783,8 @@ namespace PortableMcp
                         return ToolQaBrowserCmd(args);
                     case "run_agent_task":
                         return ToolRunAgentTask(args);
+                    case "portable_stop":
+                        return ToolStop(args);
                     default:
                         return ToolResult(new Dictionary<string, object>
                         {
@@ -1130,6 +1138,7 @@ namespace PortableMcp
             if (string.IsNullOrWhiteSpace(goal)) throw new ArgumentException("goal is required");
             string model = JsonUtil.GetStr(args, "model", "qwen3.5:9b");
             int timeoutSec = Math.Max(30, Math.Min(1800, JsonUtil.GetInt(args, "timeout_sec", 300)));
+            bool keepWarm = JsonUtil.GetBool(args, "keep_warm", true);
             var ctxFiles = JsonUtil.GetStrList(args, "context_files");
 
             var fullPrompt = new StringBuilder();
@@ -1149,10 +1158,11 @@ namespace PortableMcp
 
             string promptB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(fullPrompt.ToString()));
             string launcher = ScriptPath("launcher.ps1");
+            string warmFlags = keepWarm ? " -ReuseWarmServices -KeepWarmOnExit" : "";
             string psScript =
                 "$ErrorActionPreference='Continue';" +
                 "$p=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + promptB64 + "'));" +
-                "& " + PsQuote(launcher) + " -Mode LOCAL -LaunchTarget Agent -ModelTag " + PsQuote(model) + " -TargetDir " + PsQuote(ws) + " -Prompt $p;" +
+                "& " + PsQuote(launcher) + " -Mode LOCAL -LaunchTarget Agent -ModelTag " + PsQuote(model) + " -TargetDir " + PsQuote(ws) + warmFlags + " -Prompt $p;" +
                 "exit $LASTEXITCODE";
 
             string encodedCmd = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
@@ -1196,6 +1206,26 @@ namespace PortableMcp
                 { "stderr", TailString(rawErr, 4000) }
             };
             return ToolResult(payload, !ok);
+        }
+
+        private Dictionary<string, object> ToolStop(Dictionary<string, object> args)
+        {
+            string stopScript = ScriptPath("stop.ps1");
+            var run = ProcUtil.RunCapture(
+                "powershell.exe",
+                new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", stopScript, "-Quiet" },
+                _kitRoot,
+                null,
+                20000
+            );
+            bool ok = !JsonUtil.GetBool(run, "timed_out", false) && JsonUtil.GetInt(run, "exit_code", -1) == 0;
+            return ToolResult(new Dictionary<string, object>
+            {
+                { "ok", ok },
+                { "stopped", ok },
+                { "elapsed_ms", run["elapsed_ms"] },
+                { "stderr", JsonUtil.GetStr(run, "stderr") }
+            }, !ok);
         }
 
         private static string PsQuote(string s)

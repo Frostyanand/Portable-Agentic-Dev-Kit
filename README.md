@@ -263,10 +263,11 @@ External orchestrators (Antigravity, Claude Code/Desktop, Cursor, or custom mult
 }
 ```
 
-### Exposed MCP Tools (`tools/list`)
+### Exposed MCP Tools (`tools/list` — 12 Tools)
 | Tool | Kind | Purpose |
 | :--- | :---: | :--- |
 | **`portable_status`** | Surgical | Check binaries, Ollama/Proxy ports (`11435`/`11436`), available models, browser binary, & workspace `qa.db`/`qa-env`. |
+| **`portable_stop`** | Surgical | Cleanly stop portable Ollama (`11435`), Tool Proxy (`11436`), tracked `qa-env` dev servers, and lingering `agent-browser` processes. |
 | **`read_external`** | Surgical | Read-only bounded view of any host file outside a workspace. |
 | **`find_external`** | Surgical | Read-only glob file search across host directories. |
 | **`copy_to_workspace`** | Surgical | Safely copy an external file inside a workspace (rejects path traversal). |
@@ -275,7 +276,7 @@ External orchestrators (Antigravity, Claude Code/Desktop, Cursor, or custom mult
 | **`qa_api_call` / `qa_api_suite`** | QA | Run single REST checks or full SQLite suites with `qa.db` auth tokens & status/body assertions. |
 | **`qa_db_op`** | QA | Initialize and query per-project test accounts, fixtures, API cases, and QA runs in `qa.db`. |
 | **`qa_browser_cmd`** | QA | Drive headless Chrome/Edge via `agent-browser.exe` (`open`, `snapshot`, `fill`, `click`, `eval`, `errors`, `console`, `network`). |
-| **`run_agent_task`** | Agentic | Delegate an autonomous coding, testing, `/qa`, or bug-fixing task (`goal`, `workspace`, `model`, `context_files`, `timeout_sec`) and receive structured output + `changed_files`. |
+| **`run_agent_task`** | Agentic | Delegate an autonomous coding, testing, `/qa`, or bug-fixing task (`goal`, `workspace`, `model`, `context_files`, `timeout_sec`, `keep_warm`) and receive structured output + `changed_files`. |
 
 ---
 

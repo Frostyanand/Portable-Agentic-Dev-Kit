@@ -35,7 +35,9 @@ param (
     [int]$Port = 11435,
     [int]$ProxyPort = 11436,
     [string]$Prompt = "",
-    [switch]$ContinueSession
+    [switch]$ContinueSession,
+    [switch]$ReuseWarmServices,
+    [switch]$KeepWarmOnExit
 )
 
 $ErrorActionPreference = "Stop"
@@ -634,30 +636,34 @@ Write-Host "`nStarting Ollama server on 127.0.0.1:$Port (num_ctx=$ComputedCtx, K
 
 $ServerStartedByUs = $false
 $PortConns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
-if ($PortConns) {
-    # Ensure existing listener uses the freshly computed hardware context length
-    Write-Host " [RESTARTING FOR NEW CONTEXT]" -ForegroundColor Yellow
-    & $StopScript -Port $Port -ProxyPort $ProxyPort -Quiet
-    Start-Sleep -Seconds 1
-}
+if ($PortConns -and $ReuseWarmServices) {
+    Write-Host " [REUSING WARM]" -ForegroundColor Green
+} else {
+    if ($PortConns) {
+        # Ensure existing listener uses the freshly computed hardware context length
+        Write-Host " [RESTARTING FOR NEW CONTEXT]" -ForegroundColor Yellow
+        & $StopScript -Port $Port -ProxyPort $ProxyPort -Quiet
+        Start-Sleep -Seconds 1
+    }
 
-try {
-    $ServerProcess = Start-Process -FilePath $RuntimeExe `
-        -ArgumentList "serve" `
-        -WorkingDirectory $ProjectRoot `
-        -RedirectStandardOutput $ServerOutLog `
-        -RedirectStandardError $ServerErrLog `
-        -WindowStyle Hidden `
-        -PassThru
+    try {
+        $ServerProcess = Start-Process -FilePath $RuntimeExe `
+            -ArgumentList "serve" `
+            -WorkingDirectory $ProjectRoot `
+            -RedirectStandardOutput $ServerOutLog `
+            -RedirectStandardError $ServerErrLog `
+            -WindowStyle Hidden `
+            -PassThru
 
-    $ServerStartedByUs = $true
-    $ServerProcess.Id | Set-Content -Path $PidFile -Force
-    Write-Host " [ONLINE, PID: $($ServerProcess.Id)]" -ForegroundColor Green
-} catch {
-    Write-Host " [FAILED]" -ForegroundColor Red
-    Write-Host "`nFailed to start Ollama server: $_" -ForegroundColor Red
-    if (-not $Prompt) { Read-Host "`nPress Enter to exit..." }
-    exit 1
+        $ServerStartedByUs = $true
+        $ServerProcess.Id | Set-Content -Path $PidFile -Force
+        Write-Host " [ONLINE, PID: $($ServerProcess.Id)]" -ForegroundColor Green
+    } catch {
+        Write-Host " [FAILED]" -ForegroundColor Red
+        Write-Host "`nFailed to start Ollama server: $_" -ForegroundColor Red
+        if (-not $Prompt) { Read-Host "`nPress Enter to exit..." }
+        exit 1
+    }
 }
 
 # 7. Wait for Ollama Server Health Check
@@ -735,29 +741,34 @@ try {
             & $RuntimeExe @chatArgs
         }
     } else {
-        # Start Tool Call Proxy on ProxyPort -> Port
+        # Start or reuse Tool Call Proxy on ProxyPort -> Port
         Write-Host "Starting OpenCode Tool Proxy on 127.0.0.1:$ProxyPort..." -NoNewline
-        $ProxyProcess = Start-Process -FilePath $ToolProxyExe `
-            -ArgumentList "--port", "$ProxyPort", "--upstream", "http://127.0.0.1:$Port", "--log", "`"$ProxyLog`"" `
-            -WorkingDirectory $ProjectRoot `
-            -WindowStyle Hidden `
-            -PassThru
-        $ProxyProcess.Id | Set-Content -Path $ProxyPidFile -Force
+        $ProxyConns = Get-NetTCPConnection -LocalPort $ProxyPort -State Listen -ErrorAction SilentlyContinue
+        if ($ProxyConns -and $ReuseWarmServices) {
+            Write-Host " [REUSING WARM]" -ForegroundColor Green
+        } else {
+            $ProxyProcess = Start-Process -FilePath $ToolProxyExe `
+                -ArgumentList "--port", "$ProxyPort", "--upstream", "http://127.0.0.1:$Port", "--log", "`"$ProxyLog`"" `
+                -WorkingDirectory $ProjectRoot `
+                -WindowStyle Hidden `
+                -PassThru
+            $ProxyProcess.Id | Set-Content -Path $ProxyPidFile -Force
 
-        $proxyReady = $false
-        for ($i = 0; $i -lt 15; $i++) {
-            try {
-                $null = Invoke-WebRequest -Uri "http://127.0.0.1:$ProxyPort/" -UseBasicParsing -TimeoutSec 1 -ErrorAction Stop
-                $proxyReady = $true
-                break
-            } catch {}
-            Start-Sleep -Milliseconds 300
+            $proxyReady = $false
+            for ($i = 0; $i -lt 15; $i++) {
+                try {
+                    $null = Invoke-WebRequest -Uri "http://127.0.0.1:$ProxyPort/" -UseBasicParsing -TimeoutSec 1 -ErrorAction Stop
+                    $proxyReady = $true
+                    break
+                } catch {}
+                Start-Sleep -Milliseconds 300
+            }
+            if (-not $proxyReady) {
+                Write-Host " [FAILED]" -ForegroundColor Red
+                throw "Tool proxy failed to listen on port $ProxyPort"
+            }
+            Write-Host " [READY, PID: $($ProxyProcess.Id)]" -ForegroundColor Green
         }
-        if (-not $proxyReady) {
-            Write-Host " [FAILED]" -ForegroundColor Red
-            throw "Tool proxy failed to listen on port $ProxyPort"
-        }
-        Write-Host " [READY, PID: $($ProxyProcess.Id)]" -ForegroundColor Green
 
         # Dynamically update opencode.json with all discovered models and adaptive context limits
         $MaxOutputTokens = if ($TotalRamGB -ge 30 -or $VramGB -ge 12) { 8192 } else { 4096 }
@@ -942,9 +953,13 @@ try {
     if ($null -ne $OrigTemp) { $env:TEMP = $OrigTemp }
     if ($null -ne $OrigTmp) { $env:TMP = $OrigTmp }
     if ($null -ne $OrigPath) { $env:PATH = $OrigPath }
-    Write-Host "`n================================================================" -ForegroundColor Cyan
-    Write-Host "Stopping portable Ollama services..." -ForegroundColor Yellow
-    & $StopScript -Port $Port -ProxyPort $ProxyPort -Quiet
-    Write-Host "All portable processes cleanly stopped." -ForegroundColor Green
-    Write-Host "================================================================" -ForegroundColor Cyan
+    if ($KeepWarmOnExit) {
+        Write-Host "`nKeeping warm portable services active (-KeepWarmOnExit)." -ForegroundColor DarkGray
+    } else {
+        Write-Host "`n================================================================" -ForegroundColor Cyan
+        Write-Host "Stopping portable Ollama services..." -ForegroundColor Yellow
+        & $StopScript -Port $Port -ProxyPort $ProxyPort -Quiet
+        Write-Host "All portable processes cleanly stopped." -ForegroundColor Green
+        Write-Host "================================================================" -ForegroundColor Cyan
+    }
 }
