@@ -37,13 +37,52 @@ param (
     [string]$Prompt = "",
     [switch]$ContinueSession,
     [switch]$ReuseWarmServices,
-    [switch]$KeepWarmOnExit
+    [switch]$KeepWarmOnExit,
+    [ValidateSet("Auto", "Core", "Standalone")]
+    [string]$RuntimeProvider = "Auto",
+    [string]$CoreUrl = "http://127.0.0.1:11440",
+    [string]$MemoryDirOverride = "",
+    [string]$TempDirOverride = "",
+    [string]$ResultMetaPath = "",
+    [string]$TaskId = ""
 )
 
 $ErrorActionPreference = "Stop"
+$LaunchStartUtc = (Get-Date).ToUniversalTime().ToString("o")
+$OpenCodeExitCode = 0
+$CoreLease = $null
+$ProxyProcessStarted = $null
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectRoot = (Resolve-Path "$ScriptDir\..").Path
+$JarvisRootCandidate = Split-Path -Parent $ProjectRoot
+$JarvisCoreExe = @(
+    (Join-Path $JarvisRootCandidate "core\bin\jarvis-core.exe"),
+    (Join-Path $ProjectRoot "core\bin\jarvis-core.exe")
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+if ([string]::IsNullOrWhiteSpace($MemoryDirOverride) -and $env:PORTABLE_MEMORY_DIR_OVERRIDE) {
+    $MemoryDirOverride = $env:PORTABLE_MEMORY_DIR_OVERRIDE
+}
+if ([string]::IsNullOrWhiteSpace($TempDirOverride) -and $env:PORTABLE_TEMP_DIR_OVERRIDE) {
+    $TempDirOverride = $env:PORTABLE_TEMP_DIR_OVERRIDE
+}
+if ($env:JARVIS_CORE_URL) { $CoreUrl = $env:JARVIS_CORE_URL }
+
+$UseCore = $false
+if ($RuntimeProvider -eq "Core") {
+    $UseCore = $true
+} elseif ($RuntimeProvider -eq "Auto") {
+    if ($env:JARVIS_USE_CORE -eq "1" -and $JarvisCoreExe) {
+        $UseCore = $true
+    } else {
+        try {
+            $h = Invoke-RestMethod -Uri "$($CoreUrl.TrimEnd('/'))/health" -TimeoutSec 1 -ErrorAction Stop
+            if ($h -and $h.ok) { $UseCore = $true }
+        } catch {}
+    }
+}
+$CoreUrl = $CoreUrl.TrimEnd('/')
 $RuntimeExe = Join-Path $ProjectRoot "runtime\ollama.exe"
 $ModelsDir = Join-Path $ProjectRoot "models"
 $ImportsDir = Join-Path $ModelsDir "imports"
@@ -258,12 +297,31 @@ if ($Mode -eq "USB") {
 }
 
 # 1. Validate Runtimes
-Write-Host "Checking portable runtimes..." -NoNewline
-if (-not (Test-Path $RuntimeExe)) {
-    Write-Host " [FAILED]" -ForegroundColor Red
-    Write-Host "`nError: Portable Ollama runtime was not found at: $RuntimeExe" -ForegroundColor Red
-    if (-not $Prompt) { Read-Host "`nPress Enter to exit..." }
-    exit 1
+Write-Host "Checking runtimes ($(if ($UseCore) { 'Jarvis Core' } else { 'Standalone Portable' }))..." -NoNewline
+if ($UseCore) {
+    $coreAlive = $false
+    try {
+        $hc = Invoke-RestMethod -Uri "$CoreUrl/health" -TimeoutSec 2 -ErrorAction Stop
+        if ($hc -and $hc.ok) { $coreAlive = $true }
+    } catch {}
+    if (-not $coreAlive) {
+        if (-not (Test-Path $JarvisCoreExe)) {
+            Write-Host " [FAILED]" -ForegroundColor Red
+            throw "Core runtime requested, but jarvis-core.exe not found at: $JarvisCoreExe"
+        }
+        $ensureOut = & $JarvisCoreExe ensure --port 11440 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host " [FAILED]" -ForegroundColor Red
+            throw "Failed to start Jarvis Core daemon: $ensureOut"
+        }
+    }
+} else {
+    if (-not (Test-Path $RuntimeExe)) {
+        Write-Host " [FAILED]" -ForegroundColor Red
+        Write-Host "`nError: Portable Ollama runtime was not found at: $RuntimeExe" -ForegroundColor Red
+        if (-not $Prompt) { Read-Host "`nPress Enter to exit..." }
+        exit 1
+    }
 }
 if ($LaunchTarget -eq "Agent") {
     if (-not (Test-Path $OpenCodeExe)) {
@@ -381,29 +439,98 @@ function Get-DiscoveredPortableModels {
 }
 
 Write-Host "Discovering models..." -NoNewline
-$AvailableModels = Get-DiscoveredPortableModels
+$AvailableModels = $null
+if ($UseCore) {
+    try {
+        $coreModelsResp = Invoke-RestMethod -Uri "$CoreUrl/v1/models" -TimeoutSec 5 -ErrorAction Stop
+        $coreList = [System.Collections.Generic.List[PSCustomObject]]::new()
+        $coreSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($cm in $coreModelsResp.models) {
+            if ($cm.domain -notin @("agentic-coding", "shared", "coding")) { continue }
+            if (-not $coreSeen.Add($cm.tag)) { continue }
+            $szGb = [double]$cm.size_gb
+            $szStr = if ($szGb -gt 0) { "$([math]::Round($szGb, 1)) GB" } else { "Core" }
+            $isGguf = ($cm.format -eq "gguf")
+            $coreList.Add([PSCustomObject]@{
+                Tag = $cm.tag
+                BaseTag = $cm.tag
+                DisplayName = "$($cm.tag) [core/$($cm.domain)]"
+                Size = $szStr
+                SizeGB = $szGb
+                Type = "Core ($($cm.domain))"
+                IsGguf = $isGguf
+                ThinkMode = $false
+                SourcePath = $cm.path
+            })
+            if ($cm.tag -match "^qwen3(\.5)?:" -and $cm.tag -notmatch "coder|-think") {
+                $thinkTag = "$($cm.tag)-think"
+                if ($coreSeen.Add($thinkTag)) {
+                    $coreList.Add([PSCustomObject]@{
+                        Tag = $thinkTag
+                        BaseTag = $cm.tag
+                        DisplayName = "$($cm.tag) (Think) [core]"
+                        Size = $szStr
+                        SizeGB = $szGb
+                        Type = "Core (Think)"
+                        IsGguf = $isGguf
+                        ThinkMode = $true
+                        SourcePath = $cm.path
+                    })
+                }
+            }
+        }
+        if ($coreList.Count -gt 0) { $AvailableModels = $coreList }
+    } catch {}
+}
+if (-not $AvailableModels) {
+    $AvailableModels = Get-DiscoveredPortableModels
+}
 Write-Host " [Found $($AvailableModels.Count) model(s)]" -ForegroundColor Green
 
 # 3. Audit Hardware
 Write-Host "Auditing hardware..." -NoNewline
 $HwInfo = $null
-$HwScript = Join-Path $ScriptDir "hardware-check.ps1"
-if (Test-Path $HwScript) {
+if ($UseCore) {
     try {
-        $HwInfo = & $HwScript -Json | ConvertFrom-Json
-        Write-Host " [OK]" -ForegroundColor Green
+        $coreHw = Invoke-RestMethod -Uri "$CoreUrl/v1/system/hardware" -TimeoutSec 5 -ErrorAction Stop
+        $HwInfo = [PSCustomObject]@{
+            TotalRamGB = [double]$coreHw.total_ram_gb
+            FreeRamGB = [double]$coreHw.free_ram_gb
+            NvidiaGpuFound = [bool]$coreHw.nvidia_gpu_found
+            NvidiaGpuName = $coreHw.nvidia_gpu_name
+            NvidiaVramGB = [double]$coreHw.total_vram_gb
+            FreeVramGB = [double]$coreHw.free_vram_gb
+            GpuAccelerationStatus = $coreHw.gpu_acceleration_status
+            CPU = $coreHw.cpu
+            Tier = $coreHw.tier
+        }
+        Write-Host " [OK via Core]" -ForegroundColor Green
         Write-Host "  RAM:  $($HwInfo.TotalRamGB) GB total ($($HwInfo.FreeRamGB) GB free)" -ForegroundColor DarkGray
         if ($HwInfo.NvidiaGpuFound) {
-            Write-Host "  GPU:  $($HwInfo.NvidiaGpuName) ($($HwInfo.NvidiaVramGB) GB VRAM)" -ForegroundColor DarkGray
+            Write-Host "  GPU:  $($HwInfo.NvidiaGpuName) ($($HwInfo.NvidiaVramGB) GB VRAM, $($HwInfo.FreeVramGB) GB free)" -ForegroundColor DarkGray
             Write-Host "  Mode: $($HwInfo.GpuAccelerationStatus)" -ForegroundColor DarkGray
-        } else {
-            Write-Host "  CPU:  $($HwInfo.CPU) (CPU-only execution)" -ForegroundColor DarkGray
         }
-    } catch {
-        Write-Host " [OK]" -ForegroundColor Green
+    } catch {}
+}
+if (-not $HwInfo) {
+    $HwScript = Join-Path $ScriptDir "hardware-check.ps1"
+    if (Test-Path $HwScript) {
+        try {
+            $HwInfo = & $HwScript -Json | ConvertFrom-Json
+            Write-Host " [OK]" -ForegroundColor Green
+            Write-Host "  RAM:  $($HwInfo.TotalRamGB) GB total ($($HwInfo.FreeRamGB) GB free)" -ForegroundColor DarkGray
+            if ($HwInfo.NvidiaGpuFound) {
+                Write-Host "  GPU:  $($HwInfo.NvidiaGpuName) ($($HwInfo.NvidiaVramGB) GB VRAM)" -ForegroundColor DarkGray
+                Write-Host "  Mode: $($HwInfo.GpuAccelerationStatus)" -ForegroundColor DarkGray
+            } else {
+                Write-Host "  CPU:  $($HwInfo.CPU) (CPU-only execution)" -ForegroundColor DarkGray
+            }
+        } catch {
+            Write-Host " [OK]" -ForegroundColor Green
+        }
+    } else {
+        Write-Host " [SKIPPED]" -ForegroundColor DarkGray
     }
-} else {
-    Write-Host " [SKIPPED]" -ForegroundColor DarkGray
 }
 
 $TotalRamGB = if ($HwInfo) { [double]$HwInfo.TotalRamGB } else { 16.0 }
@@ -576,9 +703,24 @@ if ($LaunchTarget -eq "Agent") {
         if ($sessChoice.Trim() -eq "2") { $ContinueSession = $true }
     }
 
-    # Initialize persistent workspace memory inside Portable_Ollama\agent\workspace_memory\<slug>
+    # Initialize persistent workspace memory (isolated task dir when MemoryDirOverride is set)
     $ProjectSlug = Get-ProjectSlug -PathStr $ResolvedTargetDir
-    $MemoryDir = Join-Path $WorkspaceMemoryRoot $ProjectSlug
+    if (-not [string]::IsNullOrWhiteSpace($MemoryDirOverride)) {
+        $MemoryDir = $MemoryDirOverride
+        $TaskConfigDir = Join-Path $MemoryDir "opencode_config"
+        if (-not (Test-Path $TaskConfigDir)) { New-Item -ItemType Directory -Path $TaskConfigDir -Force | Out-Null }
+        $baseAgents = Join-Path $OpenCodeConfigDir "AGENTS.md"
+        if (Test-Path $baseAgents) { Copy-Item $baseAgents (Join-Path $TaskConfigDir "AGENTS.md") -Force }
+        $baseCmds = Join-Path $OpenCodeConfigDir "commands"
+        if (Test-Path $baseCmds) {
+            $dstCmds = Join-Path $TaskConfigDir "commands"
+            if (-not (Test-Path $dstCmds)) { Copy-Item $baseCmds $dstCmds -Recurse -Force }
+        }
+        $EffectiveOpenCodeConfigDir = $TaskConfigDir
+    } else {
+        $MemoryDir = Join-Path $WorkspaceMemoryRoot $ProjectSlug
+        $EffectiveOpenCodeConfigDir = $OpenCodeConfigDir
+    }
     if (-not (Test-Path $MemoryDir)) {
         New-Item -ItemType Directory -Path $MemoryDir -Force | Out-Null
     }
@@ -600,7 +742,7 @@ if ($LaunchTarget -eq "Agent") {
     Write-PortableRepoMap -RootDir $ResolvedTargetDir -OutputFile $RepoMapFile
 
     # Update ACTIVE_WORKSPACE.md so the model immediately sees exact paths on turn 1
-    $ActiveWorkspacePath = Join-Path $OpenCodeConfigDir "ACTIVE_WORKSPACE.md"
+    $ActiveWorkspacePath = Join-Path $EffectiveOpenCodeConfigDir "ACTIVE_WORKSPACE.md"
     $ActiveWorkspaceContent = @"
 # Active Portable Workspace Context
 
@@ -621,97 +763,137 @@ Always read ``$RepoMapFile`` at the start of unfamiliar tasks for exact paths an
     Write-Host "$MemoryDir" -ForegroundColor Gray
 }
 
-# 6. Start Isolated Ollama Server (before changing USERPROFILE/HOME for OpenCode)
-$env:OLLAMA_MODELS = $ModelsDir
-$env:OLLAMA_HOST = "127.0.0.1:$Port"
-$env:OLLAMA_NO_CLOUD = "1"
-$env:OLLAMA_CONTEXT_LENGTH = "$ComputedCtx"
-$env:OLLAMA_FLASH_ATTENTION = "1"
-$env:OLLAMA_KV_CACHE_TYPE = "q8_0"
-$env:OLLAMA_KEEP_ALIVE = "-1"
-$env:OLLAMA_NUM_PARALLEL = if ($VramGB -ge 16) { "2" } else { "1" }
-$env:OLLAMA_MAX_LOADED_MODELS = "1"
-
-Write-Host "`nStarting Ollama server on 127.0.0.1:$Port (num_ctx=$ComputedCtx, KV=q8_0, FA=1)..." -NoNewline
-
+# 6. Acquire Core Runtime Lease OR Start Isolated Portable Ollama Server
+$RunBaseTag = if ($SelectedModel.BaseTag) { $SelectedModel.BaseTag } else { $SelectedModel.Tag }
+$UpstreamOllamaUrl = "http://127.0.0.1:$Port"
 $ServerStartedByUs = $false
-$PortConns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
-if ($PortConns -and $ReuseWarmServices) {
-    Write-Host " [REUSING WARM]" -ForegroundColor Green
+
+if ($UseCore) {
+    # Auto-ensure Jarvis Core daemon is running when binary is present
+    if ($JarvisCoreExe -and (Test-Path $JarvisCoreExe)) {
+        try {
+            $null = Invoke-RestMethod -Uri "$CoreUrl/health" -TimeoutSec 1 -ErrorAction Stop
+        } catch {
+            $corePort = 11440
+            if ($CoreUrl -match ":(\d+)$") { $corePort = [int]$Matches[1] }
+            $null = & $JarvisCoreExe ensure --port $corePort 2>&1
+        }
+    }
+    Write-Host "`nRequesting runtime lease from Jarvis Core ($CoreUrl) for '$RunBaseTag'..." -NoNewline
+    $leaseReq = @{
+        module = "agentic-dev-kit"
+        engine = "ollama"
+        model = $SelectedModel.Tag
+        domain = "agentic-coding"
+        models_dir = $ModelsDir
+        num_ctx = $ComputedCtx
+        kv_cache_type = "q8_0"
+        flash_attention = $true
+        num_parallel = $(if ($VramGB -ge 16) { 2 } else { 1 })
+        priority = 60
+        ttl_sec = 900
+    } | ConvertTo-Json -Compress
+    $CoreLease = Invoke-RestMethod -Uri "$CoreUrl/v1/runtime/acquire" -Method Post -ContentType "application/json" -Body $leaseReq -TimeoutSec 75 -ErrorAction Stop
+    if (-not $CoreLease.ok) {
+        Write-Host " [FAILED]" -ForegroundColor Red
+        throw "Jarvis Core failed to acquire runtime: $($CoreLease | ConvertTo-Json -Compress)"
+    }
+    $UpstreamOllamaUrl = $CoreLease.endpoint_url
+    $Port = [int]$CoreLease.port
+    $ComputedCtx = [int]$CoreLease.num_ctx
+    $env:OLLAMA_HOST = "127.0.0.1:$Port"
+    $env:OLLAMA_MODELS = $CoreLease.models_dir
+    $env:NO_PROXY = "127.0.0.1,localhost"
+    Write-Host " [LEASED $($CoreLease.lease_id) @ $UpstreamOllamaUrl, ctx=$ComputedCtx]" -ForegroundColor Green
 } else {
-    if ($PortConns) {
-        # Ensure existing listener uses the freshly computed hardware context length
-        Write-Host " [RESTARTING FOR NEW CONTEXT]" -ForegroundColor Yellow
-        & $StopScript -Port $Port -ProxyPort $ProxyPort -Quiet
-        Start-Sleep -Seconds 1
+    $env:OLLAMA_MODELS = $ModelsDir
+    $env:OLLAMA_HOST = "127.0.0.1:$Port"
+    $env:OLLAMA_NO_CLOUD = "1"
+    $env:OLLAMA_CONTEXT_LENGTH = "$ComputedCtx"
+    $env:OLLAMA_FLASH_ATTENTION = "1"
+    $env:OLLAMA_KV_CACHE_TYPE = "q8_0"
+    $env:OLLAMA_KEEP_ALIVE = "-1"
+    $env:OLLAMA_NUM_PARALLEL = if ($VramGB -ge 16) { "2" } else { "1" }
+    $env:OLLAMA_MAX_LOADED_MODELS = "1"
+
+    Write-Host "`nStarting Ollama server on 127.0.0.1:$Port (num_ctx=$ComputedCtx, KV=q8_0, FA=1)..." -NoNewline
+
+    $PortConns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+    if ($PortConns -and $ReuseWarmServices) {
+        Write-Host " [REUSING WARM]" -ForegroundColor Green
+    } else {
+        if ($PortConns) {
+            Write-Host " [RESTARTING FOR NEW CONTEXT]" -ForegroundColor Yellow
+            & $StopScript -Port $Port -ProxyPort $ProxyPort -Quiet
+            Start-Sleep -Seconds 1
+        }
+
+        try {
+            $ServerProcess = Start-Process -FilePath $RuntimeExe `
+                -ArgumentList "serve" `
+                -WorkingDirectory $ProjectRoot `
+                -RedirectStandardOutput $ServerOutLog `
+                -RedirectStandardError $ServerErrLog `
+                -WindowStyle Hidden `
+                -PassThru
+
+            $ServerStartedByUs = $true
+            $ServerProcess.Id | Set-Content -Path $PidFile -Force
+            Write-Host " [ONLINE, PID: $($ServerProcess.Id)]" -ForegroundColor Green
+        } catch {
+            Write-Host " [FAILED]" -ForegroundColor Red
+            Write-Host "`nFailed to start Ollama server: $_" -ForegroundColor Red
+            if (-not $Prompt) { Read-Host "`nPress Enter to exit..." }
+            exit 1
+        }
     }
 
-    try {
-        $ServerProcess = Start-Process -FilePath $RuntimeExe `
-            -ArgumentList "serve" `
-            -WorkingDirectory $ProjectRoot `
-            -RedirectStandardOutput $ServerOutLog `
-            -RedirectStandardError $ServerErrLog `
-            -WindowStyle Hidden `
-            -PassThru
+    # 7. Wait for Ollama Server Health Check
+    Write-Host "Waiting for Ollama service..." -NoNewline
+    $TimeoutSec = 60
+    $ElapsedSec = 0
+    $ServerReady = $false
 
-        $ServerStartedByUs = $true
-        $ServerProcess.Id | Set-Content -Path $PidFile -Force
-        Write-Host " [ONLINE, PID: $($ServerProcess.Id)]" -ForegroundColor Green
-    } catch {
-        Write-Host " [FAILED]" -ForegroundColor Red
-        Write-Host "`nFailed to start Ollama server: $_" -ForegroundColor Red
+    while ($ElapsedSec -lt $TimeoutSec) {
+        try {
+            $Resp = (Invoke-WebRequest -Uri "http://127.0.0.1:$Port/" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop).Content
+            if ($Resp -match "Ollama is running") {
+                $ServerReady = $true
+                break
+            }
+        } catch {}
+        Start-Sleep -Seconds 1
+        $ElapsedSec++
+        Write-Host "." -NoNewline
+    }
+
+    if (-not $ServerReady) {
+        Write-Host " [TIMEOUT]" -ForegroundColor Red
+        if (Test-Path $ServerErrLog) {
+            Write-Host "`nRecent server error logs:" -ForegroundColor Yellow
+            Get-Content -Path $ServerErrLog -Tail 15 | ForEach-Object { Write-Host "  $_" -ForegroundColor Gray }
+        }
+        if ($ServerStartedByUs) { & $StopScript -Port $Port -ProxyPort $ProxyPort -Quiet }
         if (-not $Prompt) { Read-Host "`nPress Enter to exit..." }
         exit 1
     }
-}
+    Write-Host " [READY]" -ForegroundColor Green
 
-# 7. Wait for Ollama Server Health Check
-Write-Host "Waiting for Ollama service..." -NoNewline
-$TimeoutSec = 60
-$ElapsedSec = 0
-$ServerReady = $false
-
-while ($ElapsedSec -lt $TimeoutSec) {
-    try {
-        $Resp = (Invoke-WebRequest -Uri "http://127.0.0.1:$Port/" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop).Content
-        if ($Resp -match "Ollama is running") {
-            $ServerReady = $true
-            break
+    # 8. Register Drop-in GGUF if Needed
+    if ($SelectedModel.IsGguf) {
+        Write-Host "Checking drop-in GGUF registration ($RunBaseTag)..." -NoNewline
+        $existing = (& $RuntimeExe list 2>&1) -join " "
+        if ($existing -notmatch [regex]::Escape($RunBaseTag)) {
+            Write-Host " [IMPORTING]" -ForegroundColor Yellow
+            $tempModelfile = Join-Path $LogsDir "Modelfile.$RunBaseTag.tmp"
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            [System.IO.File]::WriteAllText($tempModelfile, "FROM `"$($SelectedModel.SourcePath.Replace('\', '/'))`"`n", $utf8NoBom)
+            & $RuntimeExe create $RunBaseTag -f $tempModelfile
+            Remove-Item -Path $tempModelfile -Force -ErrorAction SilentlyContinue
+            Write-Host "GGUF registered successfully." -ForegroundColor Green
+        } else {
+            Write-Host " [READY]" -ForegroundColor Green
         }
-    } catch {}
-    Start-Sleep -Seconds 1
-    $ElapsedSec++
-    Write-Host "." -NoNewline
-}
-
-if (-not $ServerReady) {
-    Write-Host " [TIMEOUT]" -ForegroundColor Red
-    if (Test-Path $ServerErrLog) {
-        Write-Host "`nRecent server error logs:" -ForegroundColor Yellow
-        Get-Content -Path $ServerErrLog -Tail 15 | ForEach-Object { Write-Host "  $_" -ForegroundColor Gray }
-    }
-    if ($ServerStartedByUs) { & $StopScript -Port $Port -ProxyPort $ProxyPort -Quiet }
-    if (-not $Prompt) { Read-Host "`nPress Enter to exit..." }
-    exit 1
-}
-Write-Host " [READY]" -ForegroundColor Green
-
-# 8. Register Drop-in GGUF if Needed
-$RunBaseTag = if ($SelectedModel.BaseTag) { $SelectedModel.BaseTag } else { $SelectedModel.Tag }
-if ($SelectedModel.IsGguf) {
-    Write-Host "Checking drop-in GGUF registration ($RunBaseTag)..." -NoNewline
-    $existing = (& $RuntimeExe list 2>&1) -join " "
-    if ($existing -notmatch [regex]::Escape($RunBaseTag)) {
-        Write-Host " [IMPORTING]" -ForegroundColor Yellow
-        $tempModelfile = Join-Path $LogsDir "Modelfile.$RunBaseTag.tmp"
-        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-        [System.IO.File]::WriteAllText($tempModelfile, "FROM `"$($SelectedModel.SourcePath.Replace('\', '/'))`"`n", $utf8NoBom)
-        & $RuntimeExe create $RunBaseTag -f $tempModelfile
-        Remove-Item -Path $tempModelfile -Force -ErrorAction SilentlyContinue
-        Write-Host "GGUF registered successfully." -ForegroundColor Green
-    } else {
-        Write-Host " [READY]" -ForegroundColor Green
     }
 }
 
@@ -741,18 +923,31 @@ try {
             & $RuntimeExe @chatArgs
         }
     } else {
-        # Start or reuse Tool Call Proxy on ProxyPort -> Port
-        Write-Host "Starting OpenCode Tool Proxy on 127.0.0.1:$ProxyPort..." -NoNewline
+        # Start or reuse Tool Call Proxy on ProxyPort -> UpstreamOllamaUrl
+        if ($UseCore -and -not $ReuseWarmServices) {
+            for ($cand = $ProxyPort; $cand -le 11449; $cand++) {
+                if ($cand -eq 11440) { continue }
+                if (-not (Get-NetTCPConnection -LocalPort $cand -State Listen -ErrorAction SilentlyContinue)) {
+                    $ProxyPort = $cand
+                    break
+                }
+            }
+        }
+        $EffectiveProxyLog = if (-not [string]::IsNullOrWhiteSpace($MemoryDirOverride)) { Join-Path $MemoryDir "proxy.log" } else { $ProxyLog }
+        Write-Host "Starting OpenCode Tool Proxy on 127.0.0.1:$ProxyPort -> $UpstreamOllamaUrl..." -NoNewline
         $ProxyConns = Get-NetTCPConnection -LocalPort $ProxyPort -State Listen -ErrorAction SilentlyContinue
         if ($ProxyConns -and $ReuseWarmServices) {
             Write-Host " [REUSING WARM]" -ForegroundColor Green
         } else {
             $ProxyProcess = Start-Process -FilePath $ToolProxyExe `
-                -ArgumentList "--port", "$ProxyPort", "--upstream", "http://127.0.0.1:$Port", "--log", "`"$ProxyLog`"" `
+                -ArgumentList "--port", "$ProxyPort", "--upstream", "$UpstreamOllamaUrl", "--log", "`"$EffectiveProxyLog`"" `
                 -WorkingDirectory $ProjectRoot `
                 -WindowStyle Hidden `
                 -PassThru
-            $ProxyProcess.Id | Set-Content -Path $ProxyPidFile -Force
+            $ProxyProcessStarted = $ProxyProcess
+            if (-not $UseCore) {
+                $ProxyProcess.Id | Set-Content -Path $ProxyPidFile -Force
+            }
 
             $proxyReady = $false
             for ($i = 0; $i -lt 15; $i++) {
@@ -817,7 +1012,7 @@ try {
                 external_directory = [ordered]@{
                     "*" = "deny"
                     "$($MemoryDir.Replace('\', '/'))/**" = "allow"
-                    "$($OpenCodeConfigDir.Replace('\', '/'))/**" = "allow"
+                    "$($EffectiveOpenCodeConfigDir.Replace('\', '/'))/**" = "allow"
                 }
                 bash = [ordered]@{
                     "*" = "allow"
@@ -849,19 +1044,19 @@ try {
             model = "ollama/$($SelectedModel.Tag)"
         }
 
-        $OpenCodeJsonPath = Join-Path $OpenCodeConfigDir "opencode.json"
+        $OpenCodeJsonPath = Join-Path $EffectiveOpenCodeConfigDir "opencode.json"
         $OpenCodeConfigObj | ConvertTo-Json -Depth 10 | Set-Content -Path $OpenCodeJsonPath -Encoding utf8
 
-        # Scope OpenCode HOME/XDG dirs strictly inside Portable_Ollama\agent\
-        $PortableHome = Join-Path $AgentRoot "home"
+        # Scope OpenCode HOME/XDG dirs strictly inside Portable_Ollama\agent\ (or task memory dir in isolated Jarvis mode)
+        $PortableHome = if (-not [string]::IsNullOrWhiteSpace($MemoryDirOverride)) { Join-Path $MemoryDir "opencode_home" } else { Join-Path $AgentRoot "home" }
         if (-not (Test-Path $PortableHome)) { New-Item -ItemType Directory -Path $PortableHome -Force | Out-Null }
         $env:HOME = $PortableHome
         $env:USERPROFILE = $PortableHome
-        $env:XDG_CONFIG_HOME = Join-Path $AgentRoot "config"
-        $env:XDG_DATA_HOME = Join-Path $AgentRoot "data"
+        $env:XDG_CONFIG_HOME = if (-not [string]::IsNullOrWhiteSpace($MemoryDirOverride)) { $MemoryDir } else { Join-Path $AgentRoot "config" }
+        $env:XDG_DATA_HOME = if (-not [string]::IsNullOrWhiteSpace($MemoryDirOverride)) { Join-Path $MemoryDir "xdg_data" } else { Join-Path $AgentRoot "data" }
         $env:XDG_CACHE_HOME = Join-Path $AgentRoot "cache"
-        $env:XDG_STATE_HOME = Join-Path $AgentRoot "state"
-        $env:OPENCODE_CONFIG_DIR = $OpenCodeConfigDir
+        $env:XDG_STATE_HOME = if (-not [string]::IsNullOrWhiteSpace($MemoryDirOverride)) { Join-Path $MemoryDir "xdg_state" } else { Join-Path $AgentRoot "state" }
+        $env:OPENCODE_CONFIG_DIR = $EffectiveOpenCodeConfigDir
         $env:OPENCODE_DISABLE_AUTOUPDATE = "1"
         $env:PORTABLE_MEMORY_DIR = $MemoryDir
         $env:PORTABLE_WORKDIR = $ResolvedTargetDir
@@ -871,7 +1066,7 @@ try {
         if (Test-Path $QaDbExe) {
             try { $null = & $QaDbExe init --db $QaDbPath 2>$null } catch {}
         }
-        $PortableTmpDir = Join-Path $AgentRoot "tmp"
+        $PortableTmpDir = if (-not [string]::IsNullOrWhiteSpace($TempDirOverride)) { $TempDirOverride } else { Join-Path $AgentRoot "tmp" }
         if (-not (Test-Path $PortableTmpDir)) { New-Item -ItemType Directory -Path $PortableTmpDir -Force | Out-Null }
         $OrigTemp = $env:TEMP
         $OrigTmp = $env:TMP
@@ -929,7 +1124,8 @@ try {
         if ($Prompt) {
             Push-Location $ResolvedTargetDir
             try {
-                "" | & $OpenCodeExe run --auto --thinking -m "ollama/$($SelectedModel.Tag)" $Prompt
+                "" | & $OpenCodeExe run --standalone --auto --thinking -m "ollama/$($SelectedModel.Tag)" $Prompt
+                $OpenCodeExitCode = $LASTEXITCODE
             } finally {
                 Pop-Location
             }
@@ -943,10 +1139,12 @@ try {
             Write-Host "OpenCode launched in a separate terminal window (PID: $($OcProc.Id))." -ForegroundColor Green
             Write-Host "Keep this Launcher window open as your Quick Reference; Ollama & Tool Proxy will stop automatically when you close OpenCode." -ForegroundColor DarkGray
             $OcProc.WaitForExit()
+            $OpenCodeExitCode = $OcProc.ExitCode
         }
     }
 } catch {
     Write-Host "`nError during session execution: $_" -ForegroundColor Red
+    if ($OpenCodeExitCode -eq 0) { $OpenCodeExitCode = 1 }
 } finally {
     $env:HOME = $OrigHome
     $env:USERPROFILE = $OrigUserProfile
@@ -954,12 +1152,62 @@ try {
     if ($null -ne $OrigTmp) { $env:TMP = $OrigTmp }
     if ($null -ne $OrigPath) { $env:PATH = $OrigPath }
     if ($KeepWarmOnExit) {
-        Write-Host "`nKeeping warm portable services active (-KeepWarmOnExit)." -ForegroundColor DarkGray
+        Write-Host "`nKeeping warm services active (-KeepWarmOnExit)." -ForegroundColor DarkGray
+        if ($UseCore -and $CoreLease -and $CoreLease.lease_id) {
+            try {
+                $relBody = @{ lease_id = $CoreLease.lease_id; unload = $false } | ConvertTo-Json -Compress
+                $null = Invoke-RestMethod -Uri "$CoreUrl/v1/runtime/release" -Method Post -ContentType "application/json" -Body $relBody -TimeoutSec 10 -ErrorAction SilentlyContinue
+            } catch {}
+        }
     } else {
-        Write-Host "`n================================================================" -ForegroundColor Cyan
-        Write-Host "Stopping portable Ollama services..." -ForegroundColor Yellow
-        & $StopScript -Port $Port -ProxyPort $ProxyPort -Quiet
-        Write-Host "All portable processes cleanly stopped." -ForegroundColor Green
-        Write-Host "================================================================" -ForegroundColor Cyan
+        if ($UseCore) {
+            Write-Host "`nReleasing Jarvis Core runtime lease and stopping task tool proxy..." -ForegroundColor Yellow
+            if ($ProxyProcessStarted -and -not $ProxyProcessStarted.HasExited) {
+                try { Stop-Process -Id $ProxyProcessStarted.Id -Force -ErrorAction SilentlyContinue } catch {}
+            }
+            if ($CoreLease -and $CoreLease.lease_id) {
+                try {
+                    $relBody = @{ lease_id = $CoreLease.lease_id; unload = $true } | ConvertTo-Json -Compress
+                    $null = Invoke-RestMethod -Uri "$CoreUrl/v1/runtime/release" -Method Post -ContentType "application/json" -Body $relBody -TimeoutSec 15 -ErrorAction SilentlyContinue
+                } catch {}
+            }
+            Write-Host "Core lease released." -ForegroundColor Green
+        } else {
+            Write-Host "`n================================================================" -ForegroundColor Cyan
+            Write-Host "Stopping portable Ollama services..." -ForegroundColor Yellow
+            & $StopScript -Port $Port -ProxyPort $ProxyPort -Quiet
+            Write-Host "All portable processes cleanly stopped." -ForegroundColor Green
+            Write-Host "================================================================" -ForegroundColor Cyan
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ResultMetaPath)) {
+        try {
+            $metaDir = Split-Path -Parent $ResultMetaPath
+            if ($metaDir -and -not (Test-Path $metaDir)) { New-Item -ItemType Directory -Path $metaDir -Force | Out-Null }
+            $metaObj = [ordered]@{
+                task_id = $TaskId
+                runtime_mode = $(if ($UseCore) { "core-leased" } else { "standalone" })
+                core_url = $(if ($UseCore) { $CoreUrl } else { "" })
+                core_lease_id = $(if ($CoreLease) { $CoreLease.lease_id } else { "" })
+                leased_endpoint = $UpstreamOllamaUrl
+                leased_port = $Port
+                proxy_port = $ProxyPort
+                model = $SelectedModel.Tag
+                base_model = $RunBaseTag
+                num_ctx = $ComputedCtx
+                keep_warm = [bool]$KeepWarmOnExit
+                workspace = $ResolvedTargetDir
+                memory_dir = $MemoryDir
+                exit_code = $OpenCodeExitCode
+                evicted_leases = $(if ($CoreLease -and $CoreLease.evicted_leases) { @($CoreLease.evicted_leases) } else { @() })
+                hardware = $HwInfo
+                started_utc = $LaunchStartUtc
+                finished_utc = (Get-Date).ToUniversalTime().ToString("o")
+            }
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            [System.IO.File]::WriteAllText($ResultMetaPath, ($metaObj | ConvertTo-Json -Depth 6), $utf8NoBom)
+        } catch {}
     }
 }
+if ($Prompt) { exit $OpenCodeExitCode }

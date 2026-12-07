@@ -1,4 +1,4 @@
-# Fresh-Clone Bootstrapper for Portable Ollama + OpenCode Agentic Coding Workstation
+﻿# Fresh-Clone Bootstrapper for Portable Ollama + OpenCode Agentic Coding Workstation
 param(
     [switch]$UpdateRuntimes,
     [switch]$SkipModelPrompt
@@ -14,6 +14,9 @@ $ModelsDir = Join-Path $ProjectRoot "models"
 $ImportsDir = Join-Path $ModelsDir "imports"
 $LogsDir = Join-Path $ProjectRoot "logs"
 $WorkspaceDir = Join-Path $ProjectRoot "workspace"
+$McpWorkspaceDir = Join-Path $WorkspaceDir "mcp_tasks"
+$ParentDir = Split-Path -Parent $ProjectRoot
+$JarvisWorkspacesRoot = if (Test-Path (Join-Path $ParentDir "workspaces")) { Join-Path $ParentDir "workspaces\agentic-dev-kit" } else { "" }
 
 $AgentRoot = Join-Path $ProjectRoot "agent"
 $AgentBinDir = Join-Path $AgentRoot "bin"
@@ -47,6 +50,7 @@ $RequiredDirs = @(
     $ImportsDir,
     $LogsDir,
     $WorkspaceDir,
+    $McpWorkspaceDir,
     $AgentRoot,
     $AgentBinDir,
     $CacheBinDir,
@@ -61,7 +65,14 @@ $RequiredDirs = @(
 foreach ($d in $RequiredDirs) {
     if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 }
-Write-Host "  [OK] All directories ready." -ForegroundColor Green
+if ($JarvisWorkspacesRoot -and -not (Test-Path $JarvisWorkspacesRoot)) {
+    New-Item -ItemType Directory -Path $JarvisWorkspacesRoot -Force | Out-Null
+}
+$importsReadme = Join-Path $ImportsDir "README.txt"
+if (-not (Test-Path $importsReadme)) {
+    "Drop any external *.gguf model file into this folder and re-run SETUP.bat to automatically register it into models\ and connect it to Jarvis Core & MCP." | Set-Content -Path $importsReadme -Encoding UTF8
+}
+Write-Host "  [OK] All directories (including MCP workspace folders) ready." -ForegroundColor Green
 
 # Load resumable .NET downloader + catalog helpers
 $CatalogScript = Join-Path $ScriptDir "model-catalog.ps1"
@@ -246,8 +257,25 @@ $defaultCfg = [ordered]@{
 [System.IO.File]::WriteAllText($OpenCodeJsonPath, $defaultCfg, $utf8NoBom)
 Write-Host "  [OK] Configs initialized inside agent\config\opencode\." -ForegroundColor Green
 
-# 6. Hardware Audit & Optional Starter Model Download
-Write-Host "`n[6/6] Auditing hardware & checking installed models..." -ForegroundColor Yellow
+# Check & initialize Jarvis Core broker (prefer outer Jarvis core if inside Jarvis-Automation, or embedded .\core\)
+$CoreSetupCandidates = @(
+    (Join-Path $ParentDir "core\scripts\setup.ps1"),
+    (Join-Path $ProjectRoot "core\scripts\setup.ps1")
+)
+$CoreSetupScript = $CoreSetupCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($CoreSetupScript) {
+    $CoreDir = Split-Path -Parent (Split-Path -Parent $CoreSetupScript)
+    $CoreExeTarget = Join-Path $CoreDir "bin\jarvis-core.exe"
+    if (-not (Test-Path $CoreExeTarget) -or $UpdateRuntimes) {
+        Write-Host "`n[5b/6] Building & configuring Jarvis Core ($CoreDir)..." -ForegroundColor Yellow
+        & $CoreSetupScript -SkipUvDownload
+    } else {
+        Write-Host "  [SKIP] Jarvis Core already built at $CoreExeTarget." -ForegroundColor DarkGreen
+    }
+}
+
+# 6. Hardware Audit, Auto-Import GGUFs from models\imports\, & Interactive Model Manager
+Write-Host "`n[6/6] Auditing hardware, checking models\imports\, & verifying models..." -ForegroundColor Yellow
 $HwScript = Join-Path $ScriptDir "hardware-check.ps1"
 $TotalRamGB = 16.0; $VramGB = 0.0
 if (Test-Path $HwScript) {
@@ -257,20 +285,20 @@ if (Test-Path $HwScript) {
     Write-Host "  Hardware: RAM=${TotalRamGB} GB | VRAM=${VramGB} GB ($($hw.GpuAccelerationStatus))" -ForegroundColor DarkGray
 }
 
+$importedNew = @(Import-DropInGgufsToStore -TargetPort 11435)
+Invoke-CoreRescanIfAvailable
+
 $installedSet = Get-InstalledModelTagsSet
-$dropInGgufs = @(Get-ChildItem -Path $ImportsDir -Filter "*.gguf" -File -ErrorAction SilentlyContinue)
-if ($installedSet.Count -eq 0 -and $dropInGgufs.Count -eq 0 -and -not $SkipModelPrompt) {
-    Write-Host "`nNo models installed yet. Choose a starter model to download from our Top 10 list" -ForegroundColor Cyan
-    Write-Host "(or select [B] if you prefer dropping .gguf files into models\imports\ manually)." -ForegroundColor DarkGray
-    $null = Invoke-InteractiveModelCatalog -TotalRamGB $TotalRamGB -VramGB $VramGB -Port 11435
+if (-not $SkipModelPrompt) {
+    Invoke-SetupModelManager -TotalRamGB $TotalRamGB -VramGB $VramGB -Port 11435 -JustImportedTags $importedNew
 } else {
-    Write-Host "  [OK] Found $($installedSet.Count) library model(s) and $($dropInGgufs.Count) drop-in GGUF(s)." -ForegroundColor Green
+    Write-Host "  [OK] Found $($installedSet.Count) library model(s) ready in models\." -ForegroundColor Green
 }
 
 Write-Host "`nRunning verification audit (check.ps1)..." -ForegroundColor Cyan
 $checkScript = Join-Path $ScriptDir "check.ps1"
-$checkOk = if ($SkipModelPrompt) { & $checkScript -NoLogFile -AllowNoModels } else { & $checkScript -NoLogFile }
+$checkOk = if ($SkipModelPrompt -or $installedSet.Count -eq 0) { & $checkScript -NoLogFile -AllowNoModels } else { & $checkScript -NoLogFile }
 if (-not $checkOk) {
     Write-Host "Setup verification reported an action item above." -ForegroundColor Yellow
 }
-Write-Host "`nSetup complete! Launch Agent Mode via RUN_AGENT_LOCAL.bat or Plain Chat via RUN_LOCAL.bat." -ForegroundColor Green
+Write-Host "`nSetup complete! Launch Standalone via RUN_AGENT_LOCAL.bat / RUN_LOCAL.bat or MCP+Core via MCP_SERVER.bat." -ForegroundColor Green

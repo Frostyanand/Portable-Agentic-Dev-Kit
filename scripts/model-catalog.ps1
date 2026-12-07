@@ -1,4 +1,4 @@
-# Curated Top-10 Portable Model Catalog + Fast HuggingFace / Ollama Downloader
+﻿# Curated Top-10 Portable Model Catalog + Fast HuggingFace / Ollama Downloader
 param(
     [double]$TotalRamGB = 16.0,
     [double]$VramGB = 0.0,
@@ -483,6 +483,147 @@ function Invoke-InteractiveModelCatalog {
 
     Write-Host "Invalid selection." -ForegroundColor Red
     return $null
+}
+
+function Invoke-CoreRescanIfAvailable {
+    $parentDir = Split-Path -Parent $ProjectRoot
+    $coreExe = @((Join-Path $parentDir "core\bin\jarvis-core.exe"), (Join-Path $ProjectRoot "core\bin\jarvis-core.exe")) |
+        Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $coreExe) { return }
+    try { $null = & $coreExe scan 2>&1 } catch {}
+    try {
+        $null = Invoke-RestMethod -Uri "http://127.0.0.1:11440/v1/models/scan" -Method Post -ContentType "application/json" -Body "{}" -TimeoutSec 2 -ErrorAction SilentlyContinue
+    } catch {}
+}
+
+function Import-DropInGgufsToStore {
+    param([int]$TargetPort = 11435)
+    $addedTags = [System.Collections.Generic.List[string]]::new()
+    if (-not (Test-Path $ImportsDir)) { return $addedTags }
+    $ggufs = @(Get-ChildItem -Path $ImportsDir -Filter "*.gguf" -File -ErrorAction SilentlyContinue)
+    if ($ggufs.Count -eq 0) { return $addedTags }
+    if (-not (Test-Path $RuntimeExe)) {
+        Write-Host "  [WARN] Cannot auto-import GGUFs because runtime\ollama.exe is missing." -ForegroundColor Yellow
+        return $addedTags
+    }
+
+    $installedNow = Get-InstalledModelTagsSet
+    $startedProc = $null
+    try {
+        foreach ($gf in $ggufs) {
+            $cleanName = ([System.IO.Path]::GetFileNameWithoutExtension($gf.Name).ToLower() -replace "[^a-z0-9_\-\.]", "-").Trim("-")
+            if ([string]::IsNullOrWhiteSpace($cleanName)) { $cleanName = "imported" }
+            $customTag = "custom-${cleanName}:latest"
+            $shortTag = "custom-${cleanName}"
+            if ($installedNow.Contains($customTag) -or $installedNow.Contains($shortTag)) {
+                Write-Host "  [SKIP] '$shortTag' from $($gf.Name) already connected in models\ store." -ForegroundColor DarkGreen
+                continue
+            }
+
+            Write-Host "`n[IMPORT] Detected drop-in model: models\imports\$($gf.Name)" -ForegroundColor Cyan
+            if (-not $startedProc) {
+                $startedProc = Start-TempDownloadOllamaServer -TargetPort $TargetPort
+            }
+            $env:OLLAMA_MODELS = $ModelsDir
+            $env:OLLAMA_HOST = "127.0.0.1:$TargetPort"
+
+            $mfPath = Join-Path $LogsDir ("Modelfile." + ($shortTag -replace "[:/\\]", "_") + ".tmp")
+            $mfLines = [System.Collections.Generic.List[string]]::new()
+            $mfLines.Add("FROM `"$($gf.FullName.Replace('\', '/'))`"")
+            if ($gf.Name -match "qwen2\.5|qwen-2\.5") {
+                $mfLines.Add((Get-Qwen25CoderTemplateBlock))
+            }
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            [System.IO.File]::WriteAllText($mfPath, ($mfLines -join "`n") + "`n", $utf8NoBom)
+
+            try {
+                & $RuntimeExe create $shortTag -f $mfPath
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Host "  [WARN] Failed to register $($gf.Name) via ollama create ($LASTEXITCODE)." -ForegroundColor Yellow
+                    continue
+                }
+            } finally {
+                if (Test-Path $mfPath) { Remove-Item $mfPath -Force -ErrorAction SilentlyContinue }
+            }
+
+            $listOut = (& $RuntimeExe list 2>&1) -join "`n"
+            if ($listOut -match [regex]::Escape($shortTag)) {
+                Remove-Item -Path $gf.FullName -Force -ErrorAction SilentlyContinue
+                [void]$installedNow.Add($customTag)
+                [void]$addedTags.Add($customTag)
+                Write-Host "  [NEW MODEL ADDED] Registered '$customTag' from $($gf.Name) and connected to Portable Kit!" -ForegroundColor Green
+            }
+        }
+    } finally {
+        if ($startedProc) {
+            & $StopScript -Port $TargetPort -ProxyPort ($TargetPort + 1) -Quiet
+        }
+    }
+
+    if ($addedTags.Count -gt 0) {
+        Invoke-CoreRescanIfAvailable
+        Write-Host "  [CONNECTED] Core & MCP index refreshed for newly added model(s)." -ForegroundColor Cyan
+    }
+    return $addedTags
+}
+
+function Invoke-SetupModelManager {
+    param(
+        [double]$TotalRamGB = 16.0,
+        [double]$VramGB = 0.0,
+        [int]$Port = 11435,
+        [string[]]$JustImportedTags = @()
+    )
+
+    if ($JustImportedTags.Count -gt 0) {
+        Write-Host "`n================================================================" -ForegroundColor Green
+        Write-Host "  NEW MODEL ADDED: $($JustImportedTags -join ', ')" -ForegroundColor Green
+        Write-Host "================================================================" -ForegroundColor Green
+    }
+
+    while ($true) {
+        $installed = Get-InstalledModelTagsSet
+        Write-Host "`nInstalled models in portable models\ store ($($installed.Count)):" -ForegroundColor White
+        if ($installed.Count -eq 0) {
+            Write-Host "  (none yet)" -ForegroundColor Yellow
+            Write-Host "`nChoose how to set up models:" -ForegroundColor Cyan
+            Write-Host "  [M] Choose & download a model from our curated Top-10 list / Custom URL" -ForegroundColor White
+            Write-Host "  [L] Add later (drop any .gguf into models\imports\ and re-run SETUP.bat)" -ForegroundColor DarkYellow
+            Write-Host "  [E] End setup without downloading models right now" -ForegroundColor DarkGray
+            $ans = (Read-Host "Select [M/L/E, Default: M]").Trim()
+            if ([string]::IsNullOrWhiteSpace($ans) -or $ans -match '^[Mm]$') {
+                $added = Invoke-InteractiveModelCatalog -TotalRamGB $TotalRamGB -VramGB $VramGB -Port $Port
+                if ($added) { Invoke-CoreRescanIfAvailable }
+                continue
+            } elseif ($ans -match '^[Ll]$') {
+                Write-Host "  [TIP] Download any .gguf model later, drop it into:" -ForegroundColor Cyan
+                Write-Host "        $ImportsDir" -ForegroundColor White
+                Write-Host "        Then re-run SETUP.bat — dependencies will be skipped and the new model auto-connected!" -ForegroundColor Gray
+                break
+            } else {
+                break
+            }
+        } else {
+            foreach ($t in ($installed | Sort-Object)) {
+                Write-Host "  - $t" -ForegroundColor Green
+            }
+            Write-Host ""
+            $ans = (Read-Host "Add another model from our list, or end setup? [A = Add from list / L = Add later info / E = End setup (Default: E)]").Trim()
+            if ($ans -match '^[Aa]$') {
+                $added = Invoke-InteractiveModelCatalog -TotalRamGB $TotalRamGB -VramGB $VramGB -Port $Port
+                if ($added) {
+                    Write-Host "`n  [NEW MODEL ADDED] '$added' is now installed and connected!" -ForegroundColor Green
+                    Invoke-CoreRescanIfAvailable
+                }
+                continue
+            } elseif ($ans -match '^[Ll]$') {
+                Write-Host "  [TIP] Drop any .gguf into $ImportsDir and re-run SETUP.bat anytime." -ForegroundColor Cyan
+                break
+            } else {
+                break
+            }
+        }
+    }
 }
 
 # Support direct CLI invocation when not dot-sourced

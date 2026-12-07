@@ -886,15 +886,15 @@ namespace PortableOllama
         private static int GetSuspiciousTailLength(string buf, Dictionary<string, string> allowedTools)
         {
             if (string.IsNullOrEmpty(buf)) return 0;
-            int maxCheck = Math.Min(buf.Length, 28);
+            int maxCheck = Math.Min(buf.Length, 48);
             string tail = buf.Substring(buf.Length - maxCheck);
             string lowerTail = tail.ToLowerInvariant();
 
-            string[] prefixes = new[] { "<tool_call", "<function=", "```json" };
+            string[] prefixes = new[] { "<tool_call", "<function=", "```json", "```" };
             int hold = 0;
             foreach (string p in prefixes)
             {
-                int maxPrefix = Math.Min(p.Length - 1, lowerTail.Length);
+                int maxPrefix = Math.Min(p.Length, lowerTail.Length);
                 for (int len = maxPrefix; len >= 1; len--)
                 {
                     if (lowerTail.EndsWith(p.Substring(0, len), StringComparison.Ordinal))
@@ -905,8 +905,8 @@ namespace PortableOllama
                 }
             }
 
-            // Hold partial line-start JSON tool object e.g. "\n{" or "\n  {\"name"
-            var mJsonTail = Regex.Match(tail, @"(?s)(?:^|\n)\s*(?:```(?:json)?)?\s*\{(?:\s*""(?:n|na|nam|name|t|to|too|tool|f|fu|fun|func|funct|functi|functio|function)?)?$");
+            // Hold partial line-start JSON tool object or markdown fence e.g. "```json\n", "\n{", "\n  {\n  \"name"
+            var mJsonTail = Regex.Match(tail, @"(?s)(?:^|\n)\s*(?:```(?:json)?\s*)?(?:\{\s*(?:""(?:n|na|nam|name|t|to|too|tool|f|fu|fun|func|funct|functi|functio|function)?""?)?)?$");
             if (mJsonTail.Success && mJsonTail.Length > hold)
             {
                 hold = mJsonTail.Length;

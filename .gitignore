@@ -2,11 +2,19 @@
 runtime/
 
 # Multi-GB downloaded model blobs, manifests, metadata & dropped GGUF weights
-models/
+models/*
 !models/imports/
-models/imports/*.gguf
-models/imports/*.part
-models/imports/*.tmp
+models/imports/*
+!models/imports/README.txt
+
+# Embedded Jarvis Core runtime binaries, caches, logs & state (rebuilt by core/SETUP.bat)
+core/bin/
+core/cache/
+core/logs/
+core/runtime/
+core/state/
+core/toolchain/
+core/tools/
 
 # OpenCode runtime binaries, caches, SQLite DBs, logs & per-project user memory
 agent/bin/

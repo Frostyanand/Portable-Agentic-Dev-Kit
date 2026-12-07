@@ -276,16 +276,47 @@ namespace PortableMcp
         private readonly string _defaultWorkspace;
         private readonly string _logPath;
         private readonly bool _debugStderr;
+        private readonly string _jarvisRoot;
+        private readonly string _coreExe;
+        private readonly string _coreUrl;
+        private readonly bool _jarvisMode;
+        private readonly string _jarvisWorkspacesRoot;
         private readonly object _outLock = new object();
         private readonly object _logLock = new object();
         private StreamWriter _stdout;
 
-        public McpServer(string kitRoot, string defaultWorkspace, string logPath, bool debugStderr)
+        public McpServer(string kitRoot, string defaultWorkspace, string logPath, bool debugStderr, string coreUrl, bool forceJarvis)
         {
             _kitRoot = kitRoot;
             _defaultWorkspace = defaultWorkspace;
             _logPath = logPath;
             _debugStderr = debugStderr;
+            _coreUrl = string.IsNullOrWhiteSpace(coreUrl) ? "http://127.0.0.1:11440" : coreUrl.TrimEnd('/');
+
+            string parent = null;
+            try { parent = Directory.GetParent(_kitRoot).FullName; } catch { }
+            string outerCoreExe = string.IsNullOrEmpty(parent) ? "" : Path.Combine(parent, "core", "bin", "jarvis-core.exe");
+            string localCoreExe = Path.Combine(_kitRoot, "core", "bin", "jarvis-core.exe");
+            string candidateCoreExe = File.Exists(outerCoreExe) ? outerCoreExe : (File.Exists(localCoreExe) ? localCoreExe : "");
+            bool hasCore = !string.IsNullOrEmpty(candidateCoreExe) && File.Exists(candidateCoreExe);
+            bool hasOuterWorkspaces = !string.IsNullOrEmpty(parent) && Directory.Exists(Path.Combine(parent, "workspaces"));
+
+            _jarvisRoot = hasOuterWorkspaces && !string.IsNullOrEmpty(parent)
+                ? parent
+                : (hasCore && candidateCoreExe == localCoreExe ? _kitRoot : (forceJarvis && !string.IsNullOrEmpty(parent) ? parent : ""));
+            _coreExe = candidateCoreExe;
+            _jarvisMode = forceJarvis || hasCore || (Environment.GetEnvironmentVariable("JARVIS_USE_CORE") == "1");
+            _jarvisWorkspacesRoot = hasOuterWorkspaces
+                ? Path.Combine(parent, "workspaces", "agentic-dev-kit")
+                : (_jarvisMode ? Path.Combine(_kitRoot, "workspace", "mcp_tasks") : "");
+            if (!string.IsNullOrEmpty(_defaultWorkspace) && !Directory.Exists(_defaultWorkspace))
+            {
+                try { Directory.CreateDirectory(_defaultWorkspace); } catch { }
+            }
+            if (!string.IsNullOrEmpty(_jarvisWorkspacesRoot) && !Directory.Exists(_jarvisWorkspacesRoot))
+            {
+                try { Directory.CreateDirectory(_jarvisWorkspacesRoot); } catch { }
+            }
         }
 
         private string BinPath(string name)
@@ -355,7 +386,20 @@ namespace PortableMcp
 
         private string ResolveWorkspace(Dictionary<string, object> args, bool createIfMissing)
         {
-            string raw = JsonUtil.GetStr(args, "workspace", _defaultWorkspace);
+            string raw = JsonUtil.GetStr(args, "workspace", "");
+            string taskId = SanitizeTaskId(JsonUtil.GetStr(args, "task_id", ""));
+            if (string.IsNullOrWhiteSpace(raw) || string.Equals(raw.Trim(), "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_jarvisMode && !string.IsNullOrEmpty(_jarvisWorkspacesRoot))
+                {
+                    if (string.IsNullOrWhiteSpace(taskId)) taskId = GenerateTaskId();
+                    raw = Path.Combine(_jarvisWorkspacesRoot, taskId, "work");
+                }
+                else
+                {
+                    raw = _defaultWorkspace;
+                }
+            }
             if (string.IsNullOrWhiteSpace(raw))
             {
                 raw = Path.Combine(_kitRoot, "workspace");
@@ -395,8 +439,53 @@ namespace PortableMcp
             return full;
         }
 
-        private string ComputeMemoryDir(string workspaceFullPath)
+        private static string SanitizeTaskId(string s)
         {
+            if (string.IsNullOrWhiteSpace(s)) return "";
+            return Regex.Replace(s.Trim(), "[^a-zA-Z0-9._-]", "-").Trim('-');
+        }
+
+        private static string GenerateTaskId()
+        {
+            return "task-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 4);
+        }
+
+        private static string TryHttpPost(string url, string jsonBody, int timeoutMs)
+        {
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "POST";
+                req.Timeout = timeoutMs;
+                req.Proxy = null;
+                byte[] b = Encoding.UTF8.GetBytes(jsonBody ?? "{}");
+                req.ContentType = "application/json; charset=utf-8";
+                req.ContentLength = b.Length;
+                using (var s = req.GetRequestStream()) s.Write(b, 0, b.Length);
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    return sr.ReadToEnd();
+                }
+            }
+            catch { return null; }
+        }
+
+        private string ComputeMemoryDir(string workspaceFullPath, string taskId = "")
+        {
+            if (_jarvisMode && !string.IsNullOrEmpty(_jarvisWorkspacesRoot))
+            {
+                string wsNorm = workspaceFullPath.TrimEnd('\\', '/');
+                if (wsNorm.StartsWith(_jarvisWorkspacesRoot + "\\", StringComparison.OrdinalIgnoreCase) &&
+                    wsNorm.EndsWith("\\work", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Path.Combine(Path.GetDirectoryName(wsNorm), "meta");
+                }
+                if (!string.IsNullOrWhiteSpace(taskId))
+                {
+                    return Path.Combine(_jarvisWorkspacesRoot, SanitizeTaskId(taskId), "meta");
+                }
+            }
             string leaf = Path.GetFileName(workspaceFullPath.TrimEnd('\\', '/'));
             if (string.IsNullOrWhiteSpace(leaf)) leaf = "workspace";
             leaf = Regex.Replace(leaf, "[^a-zA-Z0-9._-]", "_");
@@ -406,7 +495,10 @@ namespace PortableMcp
                 byte[] hash = sha.ComputeHash(bytes);
                 var sb = new StringBuilder();
                 for (int i = 0; i < 4; i++) sb.Append(hash[i].ToString("x2"));
-                return Path.Combine(_kitRoot, "agent", "workspace_memory", leaf + "_" + sb.ToString());
+                string baseRoot = (_jarvisMode && !string.IsNullOrEmpty(_jarvisWorkspacesRoot))
+                    ? Path.Combine(_jarvisWorkspacesRoot, "_external_memory")
+                    : Path.Combine(_kitRoot, "agent", "workspace_memory");
+                return Path.Combine(baseRoot, leaf + "_" + sb.ToString());
             }
         }
 
@@ -429,18 +521,27 @@ namespace PortableMcp
             return "";
         }
 
-        private Dictionary<string, string> BuildWorkspaceEnv(string workspaceFullPath)
+        private Dictionary<string, string> BuildWorkspaceEnv(string workspaceFullPath, string taskId = "")
         {
-            string memDir = ComputeMemoryDir(workspaceFullPath);
+            string memDir = ComputeMemoryDir(workspaceFullPath, taskId);
             if (!Directory.Exists(memDir)) Directory.CreateDirectory(memDir);
             string qaDb = Path.Combine(memDir, "qa.db");
             var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 { "PORTABLE_WORKDIR", workspaceFullPath },
                 { "PORTABLE_MEMORY_DIR", memDir },
+                { "PORTABLE_MEMORY_DIR_OVERRIDE", memDir },
                 { "PORTABLE_QA_DB", qaDb },
+                { "JARVIS_CORE_URL", _coreUrl },
+                { "JARVIS_USE_CORE", _jarvisMode ? "1" : "0" },
                 { "NO_PROXY", "127.0.0.1,localhost" }
             };
+            if (_jarvisMode)
+            {
+                string tmpDir = Path.Combine(Path.GetDirectoryName(memDir) ?? memDir, "tmp");
+                if (!Directory.Exists(tmpDir)) Directory.CreateDirectory(tmpDir);
+                env["PORTABLE_TEMP_DIR_OVERRIDE"] = tmpDir;
+            }
             string browser = FindBrowserExe();
             if (!string.IsNullOrEmpty(browser))
             {
@@ -726,24 +827,43 @@ namespace PortableMcp
                     )
                 ),
                 ToolDef(
+                    "list_models",
+                    "List available local models from Jarvis Core (models/ index) and/or standalone portable kit manifests, with domain, size, and estimated VRAM.",
+                    MakeSchema(new Dictionary<string, object>(), null)
+                ),
+                ToolDef(
                     "run_agent_task",
-                    "Delegate a bounded autonomous coding, testing, QA, or bug-fixing task to the local model via OpenCode inside a sandboxed workspace. Returns structured output and modified files.",
+                    "Delegate a bounded autonomous coding, testing, QA, or bug-fixing task to the local model via OpenCode inside a sandboxed workspace. In Jarvis mode, creates an isolated task workspace under workspaces/agentic-dev-kit/<task_id>/, requests a runtime lease from Jarvis Core, and returns a comprehensive structured execution report.",
                     MakeSchema(
                         new Dictionary<string, object>
                         {
-                            { "workspace", Prop("string", "Workspace directory to create/run the agent inside (all writes restricted here).") },
-                            { "goal", Prop("string", "Clear task instructions or /qa /tdd-fullstack workflow goal.") },
-                            { "model", Prop("string", "Ollama model tag (default 'qwen3.5:9b', e.g. 'qwen3.5:9b-think', 'qwen3-coder-next:q4_K_M').") },
+                            { "goal", Prop("string", "Clear task instructions or /plan-task /qa /tdd-fullstack workflow goal.") },
+                            { "task_id", Prop("string", "Optional task identifier (auto-generated if omitted). Used to isolate workspace/meta/tmp under workspaces/agentic-dev-kit/<task_id>/.") },
+                            { "workspace", Prop("string", "Optional workspace directory. Omit or pass 'auto' in Jarvis mode to automatically provision workspaces/agentic-dev-kit/<task_id>/work/.") },
+                            { "model", Prop("string", "Model tag to request from Core/Ollama (default 'qwen3.5:9b', e.g. 'qwen2.5-coder:7b', 'qwen3.5:9b-think').") },
+                            { "use_core", EnumProp("Runtime provider mode: 'auto' (default, uses Core if available), 'core', or 'standalone'.", "auto", "core", "standalone") },
                             { "context_files", ArrayProp("Optional external or workspace file paths for read-only context reference.") },
                             { "timeout_sec", Prop("integer", "Hard timeout in seconds (default 300, max 1800).") },
-                            { "keep_warm", Prop("boolean", "Keep warm Ollama/Proxy and active qa-env servers alive across calls for faster chained workflows (default true).") }
+                            { "keep_warm", Prop("boolean", "Keep leased model/proxy warm after completion (default false in Core mode to return VRAM to Master, true in standalone mode).") }
                         },
-                        new[] { "workspace", "goal" }
+                        new[] { "goal" }
+                    )
+                ),
+                ToolDef(
+                    "inspect_task_result",
+                    "Inspect the saved task_report.json, workspace files, and PLAN/TASKS/NOTES artifacts for a completed or in-progress task_id or workspace without invoking an LLM.",
+                    MakeSchema(
+                        new Dictionary<string, object>
+                        {
+                            { "task_id", Prop("string", "Task ID under workspaces/agentic-dev-kit/<task_id>/.") },
+                            { "workspace", Prop("string", "Optional explicit workspace directory path.") }
+                        },
+                        null
                     )
                 ),
                 ToolDef(
                     "portable_stop",
-                    "Cleanly stop portable Ollama (11435), Tool Proxy (11436), any tracked qa-env dev servers, and lingering agent-browser processes inside this kit without affecting host services.",
+                    "Cleanly stop portable Ollama (11435), Tool Proxy, any tracked qa-env dev servers, lingering agent-browser processes, and release active agentic-dev-kit leases on Jarvis Core.",
                     MakeSchema(new Dictionary<string, object>(), null)
                 )
             };
@@ -763,6 +883,8 @@ namespace PortableMcp
                 {
                     case "portable_status":
                         return ToolStatus(args);
+                    case "list_models":
+                        return ToolListModels(args);
                     case "read_external":
                         return ToolReadExternal(args);
                     case "find_external":
@@ -783,6 +905,8 @@ namespace PortableMcp
                         return ToolQaBrowserCmd(args);
                     case "run_agent_task":
                         return ToolRunAgentTask(args);
+                    case "inspect_task_result":
+                        return ToolInspectTaskResult(args);
                     case "portable_stop":
                         return ToolStop(args);
                     default:
@@ -863,15 +987,27 @@ namespace PortableMcp
                 }
             }
 
+            var coreHealth = JsonUtil.TryParseAny(TryHttpGet(_coreUrl + "/health", 1200)) as Dictionary<string, object>;
+            bool coreOnline = coreHealth != null && JsonUtil.GetBool(coreHealth, "ok", false);
+            var coreHardware = coreOnline ? (JsonUtil.TryParseAny(TryHttpGet(_coreUrl + "/v1/system/hardware", 2000)) as Dictionary<string, object>) : null;
+            var coreModels = coreOnline ? (JsonUtil.TryParseAny(TryHttpGet(_coreUrl + "/v1/models", 2000)) as Dictionary<string, object>) : null;
+
             var result = new Dictionary<string, object>
             {
                 { "ok", true },
                 { "kit_root", _kitRoot },
+                { "jarvis_mode", _jarvisMode },
+                { "jarvis_workspaces_root", _jarvisWorkspacesRoot },
+                { "core_exe_found", !string.IsNullOrEmpty(_coreExe) },
+                { "core_url", _coreUrl },
+                { "core_online", coreOnline },
+                { "core_hardware", coreHardware },
+                { "core_models", coreModels },
                 { "ollama_port_11435", ollamaUp },
                 { "proxy_port_11436", proxyUp },
                 { "browser_exe", FindBrowserExe() },
                 { "binaries", binStatus },
-                { "models", models }
+                { "standalone_models", models }
             };
 
             string wsRaw = JsonUtil.GetStr(args, "workspace", _defaultWorkspace);
@@ -887,6 +1023,71 @@ namespace PortableMcp
                 result["qa_env_status"] = stJson ?? JsonUtil.GetStr(st, "stdout");
             }
             return ToolResult(result, false);
+        }
+
+        private Dictionary<string, object> ToolListModels(Dictionary<string, object> args)
+        {
+            var outMap = new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "jarvis_mode", _jarvisMode },
+                { "core_url", _coreUrl }
+            };
+            var coreModels = JsonUtil.TryParseAny(TryHttpGet(_coreUrl + "/v1/models", 2500)) as Dictionary<string, object>;
+            if (coreModels != null)
+            {
+                outMap["source"] = "core";
+                outMap["models"] = coreModels.ContainsKey("models") ? coreModels["models"] : new object[0];
+                outMap["domains"] = coreModels.ContainsKey("domains") ? coreModels["domains"] : new object[0];
+                return ToolResult(outMap, false);
+            }
+
+            if (!string.IsNullOrEmpty(_coreExe) && File.Exists(_coreExe))
+            {
+                var scan = ProcUtil.RunCapture(_coreExe, new[] { "scan" }, _kitRoot, null, 10000);
+                var scanObj = JsonUtil.TryParseAny(JsonUtil.GetStr(scan, "stdout")) as Dictionary<string, object>;
+                if (scanObj != null)
+                {
+                    outMap["source"] = "core_scan_cli";
+                    outMap["models"] = scanObj.ContainsKey("models") ? scanObj["models"] : new object[0];
+                    outMap["domains"] = scanObj.ContainsKey("domains") ? scanObj["domains"] : new object[0];
+                    return ToolResult(outMap, false);
+                }
+            }
+
+            var standalone = new List<string>();
+            var standaloneSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] libRoots = new[]
+            {
+                Path.Combine(_kitRoot, "models", "manifests", "registry.ollama.ai", "library"),
+                Path.Combine(_kitRoot, "models", "manifests-v2", "ollama.com", "library")
+            };
+            foreach (var libRoot in libRoots)
+            {
+                if (!Directory.Exists(libRoot)) continue;
+                foreach (var modelDir in Directory.GetDirectories(libRoot))
+                {
+                    string modelName = Path.GetFileName(modelDir);
+                    foreach (var tagFile in Directory.GetFiles(modelDir))
+                    {
+                        string t = modelName + ":" + Path.GetFileName(tagFile);
+                        if (standaloneSeen.Add(t)) standalone.Add(t);
+                    }
+                }
+            }
+            string importsDir = Path.Combine(_kitRoot, "models", "imports");
+            if (Directory.Exists(importsDir))
+            {
+                foreach (var gf in Directory.GetFiles(importsDir, "*.gguf"))
+                {
+                    string stem = Regex.Replace(Path.GetFileNameWithoutExtension(gf).ToLowerInvariant(), @"[^a-z0-9_\-\.]", "-").Trim('-');
+                    string t = "custom-" + stem;
+                    if (standaloneSeen.Add(t)) standalone.Add(t);
+                }
+            }
+            outMap["source"] = "standalone";
+            outMap["models"] = standalone;
+            return ToolResult(outMap, false);
         }
 
         private Dictionary<string, object> WrapJsonCli(string exe, IEnumerable<string> cliArgs, string workDir, Dictionary<string, string> env, int timeoutMs)
@@ -1131,14 +1332,61 @@ namespace PortableMcp
             return map;
         }
 
+        private static string ReadTrimmedFile(string path, int maxChars)
+        {
+            try
+            {
+                if (!File.Exists(path)) return "";
+                string txt = File.ReadAllText(path, Encoding.UTF8);
+                if (txt.Length <= maxChars) return txt;
+                return txt.Substring(0, maxChars) + "\n...[truncated]...";
+            }
+            catch { return ""; }
+        }
+
+        private static string ExtractAgentOutput(string rawOut)
+        {
+            if (string.IsNullOrEmpty(rawOut)) return "";
+            string marker = "Tools:    read, write, edit, glob, grep, shell (offline mode)";
+            int idx = rawOut.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                int lineEnd = rawOut.IndexOf('\n', idx);
+                if (lineEnd >= 0)
+                {
+                    string after = rawOut.Substring(lineEnd + 1);
+                    // Skip the closing banner line of '=' if present
+                    string trimmed = after.TrimStart('\r', '\n');
+                    if (trimmed.StartsWith("========"))
+                    {
+                        int nl = trimmed.IndexOf('\n');
+                        if (nl >= 0) trimmed = trimmed.Substring(nl + 1);
+                    }
+                    int stopIdx = trimmed.IndexOf("\nReleasing Jarvis Core runtime lease", StringComparison.OrdinalIgnoreCase);
+                    if (stopIdx < 0) stopIdx = trimmed.IndexOf("\nStopping portable Ollama services", StringComparison.OrdinalIgnoreCase);
+                    if (stopIdx >= 0) trimmed = trimmed.Substring(0, stopIdx);
+                    return TailString(trimmed.Trim(), 16000);
+                }
+            }
+            return TailString(rawOut, 16000);
+        }
+
         private Dictionary<string, object> ToolRunAgentTask(Dictionary<string, object> args)
         {
-            string ws = ResolveWorkspace(args, true);
+            string taskId = SanitizeTaskId(JsonUtil.GetStr(args, "task_id", ""));
+            if (string.IsNullOrWhiteSpace(taskId)) taskId = GenerateTaskId();
+
+            var argsWithTask = new Dictionary<string, object>(args);
+            argsWithTask["task_id"] = taskId;
+            string ws = ResolveWorkspace(argsWithTask, true);
+
             string goal = JsonUtil.GetStr(args, "goal");
             if (string.IsNullOrWhiteSpace(goal)) throw new ArgumentException("goal is required");
             string model = JsonUtil.GetStr(args, "model", "qwen3.5:9b");
             int timeoutSec = Math.Max(30, Math.Min(1800, JsonUtil.GetInt(args, "timeout_sec", 300)));
-            bool keepWarm = JsonUtil.GetBool(args, "keep_warm", true);
+            string useCoreMode = JsonUtil.GetStr(args, "use_core", "auto").ToLowerInvariant();
+            bool willUseCore = useCoreMode == "core" || (useCoreMode == "auto" && _jarvisMode);
+            bool keepWarm = JsonUtil.GetBool(args, "keep_warm", !willUseCore);
             var ctxFiles = JsonUtil.GetStrList(args, "context_files");
 
             var fullPrompt = new StringBuilder();
@@ -1153,37 +1401,63 @@ namespace PortableMcp
                 }
             }
 
-            var env = BuildWorkspaceEnv(ws);
+            var env = BuildWorkspaceEnv(ws, taskId);
+            string memDir = env["PORTABLE_MEMORY_DIR"];
+            string tmpDir = env.ContainsKey("PORTABLE_TEMP_DIR_OVERRIDE") ? env["PORTABLE_TEMP_DIR_OVERRIDE"] : "";
+            string launchMetaPath = Path.Combine(memDir, "launch_meta.json");
+            string reportPath = Path.Combine(memDir, "task_report.json");
+
             var before = SnapshotFiles(ws);
 
             string promptB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(fullPrompt.ToString()));
             string launcher = ScriptPath("launcher.ps1");
             string warmFlags = keepWarm ? " -ReuseWarmServices -KeepWarmOnExit" : "";
-            string psScript =
-                "$ErrorActionPreference='Continue';" +
-                "$p=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + promptB64 + "'));" +
-                "& " + PsQuote(launcher) + " -Mode LOCAL -LaunchTarget Agent -ModelTag " + PsQuote(model) + " -TargetDir " + PsQuote(ws) + warmFlags + " -Prompt $p;" +
-                "exit $LASTEXITCODE";
+            string providerArg = useCoreMode == "core" ? "Core" : (useCoreMode == "standalone" ? "Standalone" : "Auto");
+            string psCmd =
+                "& { $ErrorActionPreference='Continue'; " +
+                "$p=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + promptB64 + "')); " +
+                "& " + PsQuote(launcher) +
+                " -Mode LOCAL -LaunchTarget Agent" +
+                " -ModelTag " + PsQuote(model) +
+                " -TargetDir " + PsQuote(ws) +
+                " -RuntimeProvider " + PsQuote(providerArg) +
+                " -CoreUrl " + PsQuote(_coreUrl) +
+                " -MemoryDirOverride " + PsQuote(memDir) +
+                (string.IsNullOrEmpty(tmpDir) ? "" : " -TempDirOverride " + PsQuote(tmpDir)) +
+                " -ResultMetaPath " + PsQuote(launchMetaPath) +
+                " -TaskId " + PsQuote(taskId) +
+                warmFlags +
+                " -Prompt $p; exit $LASTEXITCODE }";
 
-            string encodedCmd = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
             var run = ProcUtil.RunCapture(
                 "powershell.exe",
-                new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encodedCmd },
+                new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-Command", psCmd },
                 _kitRoot,
                 env,
                 timeoutSec * 1000
             );
 
             var after = SnapshotFiles(ws);
+            var createdFiles = new List<string>();
+            var modifiedFiles = new List<string>();
             var changedFiles = new List<string>();
             foreach (var kv in after)
             {
+                string rel = kv.Key.Substring(ws.Length).TrimStart('\\', '/');
                 long oldSig;
-                if (!before.TryGetValue(kv.Key, out oldSig) || oldSig != kv.Value)
+                if (!before.TryGetValue(kv.Key, out oldSig))
                 {
-                    changedFiles.Add(kv.Key.Substring(ws.Length).TrimStart('\\', '/'));
+                    createdFiles.Add(rel);
+                    changedFiles.Add(rel);
+                }
+                else if (oldSig != kv.Value)
+                {
+                    modifiedFiles.Add(rel);
+                    changedFiles.Add(rel);
                 }
             }
+            createdFiles.Sort(StringComparer.OrdinalIgnoreCase);
+            modifiedFiles.Sort(StringComparer.OrdinalIgnoreCase);
             changedFiles.Sort(StringComparer.OrdinalIgnoreCase);
 
             string rawOut = StripAnsi(JsonUtil.GetStr(run, "stdout"));
@@ -1192,20 +1466,114 @@ namespace PortableMcp
             bool timedOut = JsonUtil.GetBool(run, "timed_out", false);
             bool ok = !timedOut && exitCode == 0;
 
+            if ((timedOut || !ok) && willUseCore)
+            {
+                // Ensure Core lease and any orphaned tool proxy are released even on timeout/kill
+                TryHttpPost(_coreUrl + "/v1/runtime/release", "{\"module\":\"agentic-dev-kit\",\"unload\":true}", 5000);
+            }
+
+            Dictionary<string, object> launchMeta = null;
+            if (File.Exists(launchMetaPath))
+            {
+                launchMeta = JsonUtil.TryParseAny(File.ReadAllText(launchMetaPath, Encoding.UTF8)) as Dictionary<string, object>;
+            }
+
+            var artifacts = new Dictionary<string, object>
+            {
+                { "plan_md", ReadTrimmedFile(Path.Combine(memDir, "PLAN.md"), 4000) },
+                { "tasks_md", ReadTrimmedFile(Path.Combine(memDir, "TASKS.md"), 4000) },
+                { "notes_md", ReadTrimmedFile(Path.Combine(memDir, "NOTES.md"), 4000) }
+            };
+
             var payload = new Dictionary<string, object>
             {
                 { "ok", ok },
+                { "task_id", taskId },
                 { "model", model },
+                { "runtime_mode", launchMeta != null ? JsonUtil.GetStr(launchMeta, "runtime_mode", willUseCore ? "core-leased" : "standalone") : (willUseCore ? "core-leased" : "standalone") },
+                { "core_lease", launchMeta },
                 { "workspace", ws },
+                { "memory_dir", memDir },
                 { "qa_db", env["PORTABLE_QA_DB"] },
+                { "report_file", reportPath },
                 { "exit_code", exitCode },
                 { "timed_out", timedOut },
                 { "elapsed_ms", run["elapsed_ms"] },
+                { "created_files", createdFiles },
+                { "modified_files", modifiedFiles },
                 { "changed_files", changedFiles },
-                { "output", TailString(rawOut, 16000) },
+                { "artifacts", artifacts },
+                { "agent_output", ExtractAgentOutput(rawOut) },
+                { "launcher_output_tail", TailString(rawOut, 4000) },
                 { "stderr", TailString(rawErr, 4000) }
             };
+
+            try
+            {
+                File.WriteAllText(reportPath, JsonUtil.Serialize(payload), new UTF8Encoding(false));
+            }
+            catch { }
+
             return ToolResult(payload, !ok);
+        }
+
+        private Dictionary<string, object> ToolInspectTaskResult(Dictionary<string, object> args)
+        {
+            string taskId = SanitizeTaskId(JsonUtil.GetStr(args, "task_id", ""));
+            string wsRaw = JsonUtil.GetStr(args, "workspace", "");
+            string ws = "";
+            string memDir = "";
+            if (!string.IsNullOrWhiteSpace(wsRaw))
+            {
+                ws = Path.GetFullPath(wsRaw.Trim());
+                memDir = ComputeMemoryDir(ws, taskId);
+            }
+            else if (!string.IsNullOrWhiteSpace(taskId) && !string.IsNullOrEmpty(_jarvisWorkspacesRoot))
+            {
+                string taskRoot = Path.Combine(_jarvisWorkspacesRoot, taskId);
+                ws = Path.Combine(taskRoot, "work");
+                memDir = Path.Combine(taskRoot, "meta");
+            }
+            else
+            {
+                throw new ArgumentException("Provide either task_id or workspace");
+            }
+
+            string reportPath = Path.Combine(memDir, "task_report.json");
+            object reportObj = File.Exists(reportPath) ? JsonUtil.TryParseAny(File.ReadAllText(reportPath, Encoding.UTF8)) : null;
+
+            var files = new List<Dictionary<string, object>>();
+            if (Directory.Exists(ws))
+            {
+                foreach (var f in Directory.GetFiles(ws, "*", SearchOption.AllDirectories))
+                {
+                    if (f.Contains("\\.git\\") || f.Contains("\\node_modules\\") || f.Contains("\\__pycache__\\")) continue;
+                    var fi = new FileInfo(f);
+                    files.Add(new Dictionary<string, object>
+                    {
+                        { "path", f.Substring(ws.Length).TrimStart('\\', '/') },
+                        { "bytes", fi.Length }
+                    });
+                }
+            }
+
+            return ToolResult(new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "task_id", taskId },
+                { "workspace", ws },
+                { "memory_dir", memDir },
+                { "report_exists", File.Exists(reportPath) },
+                { "report", reportObj },
+                { "workspace_files", files },
+                { "artifacts", new Dictionary<string, object>
+                    {
+                        { "plan_md", ReadTrimmedFile(Path.Combine(memDir, "PLAN.md"), 4000) },
+                        { "tasks_md", ReadTrimmedFile(Path.Combine(memDir, "TASKS.md"), 4000) },
+                        { "notes_md", ReadTrimmedFile(Path.Combine(memDir, "NOTES.md"), 4000) }
+                    }
+                }
+            }, false);
         }
 
         private Dictionary<string, object> ToolStop(Dictionary<string, object> args)
@@ -1218,11 +1586,17 @@ namespace PortableMcp
                 null,
                 20000
             );
+            string coreReleaseResp = null;
+            if (_jarvisMode)
+            {
+                coreReleaseResp = TryHttpPost(_coreUrl + "/v1/runtime/release", "{\"module\":\"agentic-dev-kit\",\"unload\":true}", 5000);
+            }
             bool ok = !JsonUtil.GetBool(run, "timed_out", false) && JsonUtil.GetInt(run, "exit_code", -1) == 0;
             return ToolResult(new Dictionary<string, object>
             {
                 { "ok", ok },
                 { "stopped", ok },
+                { "core_release", JsonUtil.TryParseAny(coreReleaseResp) ?? coreReleaseResp },
                 { "elapsed_ms", run["elapsed_ms"] },
                 { "stderr", JsonUtil.GetStr(run, "stderr") }
             }, !ok);
@@ -1369,7 +1743,9 @@ namespace PortableMcp
             string explicitRoot = "";
             string defaultWs = "";
             string logPath = "";
+            string coreUrl = Environment.GetEnvironmentVariable("JARVIS_CORE_URL") ?? "http://127.0.0.1:11440";
             bool debugStderr = false;
+            bool forceJarvis = false;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -1377,12 +1753,14 @@ namespace PortableMcp
                 if (a == "--help" || a == "-h")
                 {
                     Console.Error.WriteLine("Portable Agentic Dev Kit MCP Server (stdio JSON-RPC 2.0)");
-                    Console.Error.WriteLine("Usage: portable-mcp.exe [--kit-root DIR] [--workspace DIR] [--log FILE] [--debug-stderr]");
+                    Console.Error.WriteLine("Usage: portable-mcp.exe [--kit-root DIR] [--workspace DIR] [--log FILE] [--core-url URL] [--jarvis] [--debug-stderr]");
                     return 0;
                 }
                 if (a == "--kit-root" && i + 1 < args.Length) { explicitRoot = args[++i]; continue; }
                 if (a == "--workspace" && i + 1 < args.Length) { defaultWs = args[++i]; continue; }
                 if (a == "--log" && i + 1 < args.Length) { logPath = args[++i]; continue; }
+                if (a == "--core-url" && i + 1 < args.Length) { coreUrl = args[++i]; continue; }
+                if (a == "--jarvis") { forceJarvis = true; continue; }
                 if (a == "--debug-stderr") { debugStderr = true; continue; }
             }
 
@@ -1391,7 +1769,7 @@ namespace PortableMcp
             {
                 logPath = Path.Combine(kitRoot, "logs", "portable-mcp.log");
             }
-            var server = new McpServer(kitRoot, defaultWs, logPath, debugStderr);
+            var server = new McpServer(kitRoot, defaultWs, logPath, debugStderr, coreUrl, forceJarvis);
             return server.Run();
         }
     }
