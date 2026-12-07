@@ -1,5 +1,7 @@
 # Portable Agentic Dev Kit
 
+> **Developer & Agent Onboarding:** See [SETUP_GUIDE.md](SETUP_GUIDE.md) for standalone vs. `Jarvis-Automation` directory layouts, Core broker integration, MCP workspace automation, Top-10 models, and `models\imports\` rescan setup.
+
 A **100% offline-capable, zero-install portable AI coding agent and local LLM workstation** for Windows x64.  
 Clone a lightweight repository (~80 KB of scripts & configs), run **`SETUP.bat`** once to bootstrap the runtimes and choose a model, carry everything on a USB drive or SSD, and run full agentic coding workflows (**OpenCode CLI + local Ollama + C# Tool-Call Proxy + Persistent Project Memory**) across laptops and high-spec GPU workstations without modifying the host OS.
 
