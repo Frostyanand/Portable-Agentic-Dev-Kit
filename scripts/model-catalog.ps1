@@ -1,4 +1,4 @@
-﻿# Curated Top-10 Portable Model Catalog + Fast HuggingFace / Ollama Downloader
+# Curated Top-10 Portable Model Catalog + Fast HuggingFace / Ollama Downloader
 param(
     [double]$TotalRamGB = 16.0,
     [double]$VramGB = 0.0,
@@ -487,8 +487,9 @@ function Invoke-InteractiveModelCatalog {
 
 function Invoke-CoreRescanIfAvailable {
     $parentDir = Split-Path -Parent $ProjectRoot
-    $coreExe = @((Join-Path $parentDir "core\bin\jarvis-core.exe"), (Join-Path $ProjectRoot "core\bin\jarvis-core.exe")) |
-        Where-Object { Test-Path $_ } | Select-Object -First 1
+    $grandParentDir = if ($parentDir) { Split-Path -Parent $parentDir } else { "" }
+    $coreExe = @((Join-Path $grandParentDir "core\bin\jarvis-core.exe"), (Join-Path $parentDir "core\bin\jarvis-core.exe"), (Join-Path $ProjectRoot "core\bin\jarvis-core.exe")) |
+        Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
     if (-not $coreExe) { return }
     try { $null = & $coreExe scan 2>&1 } catch {}
     try {

@@ -454,7 +454,7 @@ namespace JarvisCore
             var moduleModelDirs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var scannedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            // 1. Check if jarvisRoot itself is a portable module (e.g. core inside Portable-Agentic-Dev-Kit/core)
+            // 1. Check if jarvisRoot itself is a standalone module (e.g. core inside Portable-Agentic-Dev-Kit/core or Jarvis-Audio-Engine/core)
             string rootModels = Path.Combine(jarvisRoot, "models");
             if (Directory.Exists(rootModels))
             {
@@ -463,6 +463,11 @@ namespace JarvisCore
                     Directory.Exists(Path.Combine(rootModels, "manifests-v2")) ||
                     Directory.Exists(Path.Combine(rootModels, "blobs")) ||
                     Directory.Exists(Path.Combine(rootModels, "imports"));
+                bool isDirectAudioModule =
+                    Directory.Exists(Path.Combine(rootModels, "vad")) ||
+                    Directory.Exists(Path.Combine(rootModels, "asr")) ||
+                    Directory.Exists(Path.Combine(rootModels, "tts")) ||
+                    File.Exists(Path.Combine(jarvisRoot, "requirements-speech.txt"));
 
                 if (isDirectOllamaModule)
                 {
@@ -471,6 +476,15 @@ namespace JarvisCore
                     if (scannedDirs.Add(full))
                     {
                         ScanSingleModelsDir(modName, "agentic-coding", full, entries, domains, moduleModelDirs);
+                    }
+                }
+                else if (isDirectAudioModule)
+                {
+                    string modName = Path.GetFileName(jarvisRoot.TrimEnd('\\', '/'));
+                    string full = Path.GetFullPath(rootModels);
+                    if (scannedDirs.Add(full))
+                    {
+                        ScanSingleModelsDir(modName, "audio-engine", full, entries, domains, moduleModelDirs);
                     }
                 }
                 else

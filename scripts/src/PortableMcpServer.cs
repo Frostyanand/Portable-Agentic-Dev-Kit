@@ -294,20 +294,28 @@ namespace PortableMcp
             _coreUrl = string.IsNullOrWhiteSpace(coreUrl) ? "http://127.0.0.1:11440" : coreUrl.TrimEnd('/');
 
             string parent = null;
+            string grandParent = null;
             try { parent = Directory.GetParent(_kitRoot).FullName; } catch { }
-            string outerCoreExe = string.IsNullOrEmpty(parent) ? "" : Path.Combine(parent, "core", "bin", "jarvis-core.exe");
-            string localCoreExe = Path.Combine(_kitRoot, "core", "bin", "jarvis-core.exe");
-            string candidateCoreExe = File.Exists(outerCoreExe) ? outerCoreExe : (File.Exists(localCoreExe) ? localCoreExe : "");
-            bool hasCore = !string.IsNullOrEmpty(candidateCoreExe) && File.Exists(candidateCoreExe);
-            bool hasOuterWorkspaces = !string.IsNullOrEmpty(parent) && Directory.Exists(Path.Combine(parent, "workspaces"));
+            try { grandParent = string.IsNullOrEmpty(parent) ? null : Directory.GetParent(parent).FullName; } catch { }
 
-            _jarvisRoot = hasOuterWorkspaces && !string.IsNullOrEmpty(parent)
-                ? parent
-                : (hasCore && candidateCoreExe == localCoreExe ? _kitRoot : (forceJarvis && !string.IsNullOrEmpty(parent) ? parent : ""));
+            string outerCore2 = string.IsNullOrEmpty(grandParent) ? "" : Path.Combine(grandParent, "core", "bin", "jarvis-core.exe");
+            string outerCore1 = string.IsNullOrEmpty(parent) ? "" : Path.Combine(parent, "core", "bin", "jarvis-core.exe");
+            string localCoreExe = Path.Combine(_kitRoot, "core", "bin", "jarvis-core.exe");
+            string candidateCoreExe = File.Exists(outerCore2) ? outerCore2 : (File.Exists(outerCore1) ? outerCore1 : (File.Exists(localCoreExe) ? localCoreExe : ""));
+            bool hasCore = !string.IsNullOrEmpty(candidateCoreExe) && File.Exists(candidateCoreExe);
+
+            string outerWs2 = string.IsNullOrEmpty(grandParent) ? "" : Path.Combine(grandParent, "workspaces");
+            string outerWs1 = string.IsNullOrEmpty(parent) ? "" : Path.Combine(parent, "workspaces");
+            string outerWsRoot = (!string.IsNullOrEmpty(outerWs2) && Directory.Exists(outerWs2)) ? outerWs2 : ((!string.IsNullOrEmpty(outerWs1) && Directory.Exists(outerWs1)) ? outerWs1 : "");
+            bool hasOuterWorkspaces = !string.IsNullOrEmpty(outerWsRoot);
+
+            _jarvisRoot = hasOuterWorkspaces
+                ? Path.GetDirectoryName(outerWsRoot)
+                : (hasCore && candidateCoreExe == localCoreExe ? _kitRoot : (forceJarvis && !string.IsNullOrEmpty(grandParent) ? grandParent : ""));
             _coreExe = candidateCoreExe;
             _jarvisMode = forceJarvis || hasCore || (Environment.GetEnvironmentVariable("JARVIS_USE_CORE") == "1");
             _jarvisWorkspacesRoot = hasOuterWorkspaces
-                ? Path.Combine(parent, "workspaces", "agentic-dev-kit")
+                ? Path.Combine(outerWsRoot, "agentic-dev-kit")
                 : (_jarvisMode ? Path.Combine(_kitRoot, "workspace", "mcp_tasks") : "");
             if (!string.IsNullOrEmpty(_defaultWorkspace) && !Directory.Exists(_defaultWorkspace))
             {

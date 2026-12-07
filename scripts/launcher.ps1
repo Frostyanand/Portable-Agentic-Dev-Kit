@@ -56,10 +56,12 @@ $ProxyProcessStarted = $null
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectRoot = (Resolve-Path "$ScriptDir\..").Path
 $JarvisRootCandidate = Split-Path -Parent $ProjectRoot
+$JarvisGrandParent = if ($JarvisRootCandidate) { Split-Path -Parent $JarvisRootCandidate } else { "" }
 $JarvisCoreExe = @(
+    (Join-Path $JarvisGrandParent "core\bin\jarvis-core.exe"),
     (Join-Path $JarvisRootCandidate "core\bin\jarvis-core.exe"),
     (Join-Path $ProjectRoot "core\bin\jarvis-core.exe")
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
+) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 
 if ([string]::IsNullOrWhiteSpace($MemoryDirOverride) -and $env:PORTABLE_MEMORY_DIR_OVERRIDE) {
     $MemoryDirOverride = $env:PORTABLE_MEMORY_DIR_OVERRIDE

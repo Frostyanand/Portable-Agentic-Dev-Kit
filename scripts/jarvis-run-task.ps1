@@ -11,9 +11,10 @@ param(
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $KitRoot = (Resolve-Path "$ScriptDir\..").Path
-$JarvisRoot = (Resolve-Path "$KitRoot\..").Path
-$OuterWorkspaces = Join-Path $JarvisRoot "workspaces"
-$WorkspacesRoot = if (Test-Path $OuterWorkspaces) { Join-Path $OuterWorkspaces "agentic-dev-kit" } else { Join-Path $KitRoot "workspace\mcp_tasks" }
+$ParentDir = Split-Path -Parent $KitRoot
+$GrandParentDir = if ($ParentDir) { Split-Path -Parent $ParentDir } else { "" }
+$OuterWorkspaces = @($GrandParentDir, $ParentDir) | Where-Object { $_ -and (Test-Path (Join-Path $_ "workspaces")) } | Select-Object -First 1
+$WorkspacesRoot = if ($OuterWorkspaces) { Join-Path $OuterWorkspaces "workspaces\agentic-dev-kit" } else { Join-Path $KitRoot "workspace\mcp_tasks" }
 
 if ([string]::IsNullOrWhiteSpace($TaskId)) {
     $TaskId = "task-" + (Get-Date).ToString("yyyyMMdd-HHmmss") + "-" + ([guid]::NewGuid().ToString("N").Substring(0, 4))

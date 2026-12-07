@@ -1,6 +1,7 @@
 param(
     [switch]$UpdateRuntimes,
-    [switch]$SkipUvDownload
+    [switch]$SkipUvDownload,
+    [switch]$SkipOllamaDownload
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,8 +17,8 @@ $ToolsDir = Join-Path $CoreRoot "tools"
 $StateDir = Join-Path $CoreRoot "state"
 $LogsDir = Join-Path $CoreRoot "logs"
 
-$isStandaloneKitCore = (Test-Path (Join-Path $JarvisRoot "MCP_SERVER.bat")) -and -not (Test-Path (Join-Path $JarvisRoot "modules"))
-$WorkspacesRoot = if ($isStandaloneKitCore) { Join-Path $JarvisRoot "workspace" } else { Join-Path $JarvisRoot "workspaces" }
+$isStandaloneModuleCore = ((Test-Path (Join-Path $JarvisRoot "MCP_SERVER.bat")) -or (Test-Path (Join-Path $JarvisRoot "requirements-speech.txt"))) -and -not (Test-Path (Join-Path $JarvisRoot "modules"))
+$WorkspacesRoot = if ($isStandaloneModuleCore) { Join-Path $JarvisRoot "workspace" } else { Join-Path $JarvisRoot "workspaces" }
 
 foreach ($d in @($BinDir, $RuntimeOllamaDir, $ToolchainDir, $CacheUvDir, $ToolsDir, $StateDir, $LogsDir, $WorkspacesRoot)) {
     if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
@@ -47,6 +48,7 @@ Write-Host "[2/4] Checking core\runtime\ollama\ollama.exe..." -ForegroundColor Y
 $OllamaExe = Join-Path $RuntimeOllamaDir "ollama.exe"
 $SeedRuntimeCandidates = @(
     (Join-Path $JarvisRoot "runtime"),
+    (Join-Path $JarvisRoot "modules\Portable_Agentic-dev-kit\runtime"),
     (Join-Path $JarvisRoot "Portable_Agentic-dev-kit\runtime")
 )
 $KitRuntimeDir = $SeedRuntimeCandidates | Where-Object { Test-Path (Join-Path $_ "ollama.exe") } | Select-Object -First 1
@@ -55,7 +57,7 @@ if ((-not (Test-Path $OllamaExe)) -and (-not $UpdateRuntimes) -and $KitRuntimeDi
     robocopy $KitRuntimeDir $RuntimeOllamaDir /E /MT:8 /NFL /NDL /NJH /NJS | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy failed with code $LASTEXITCODE" }
     Write-Host "  [OK] Seeded Ollama runtime." -ForegroundColor Green
-} elseif (-not (Test-Path $OllamaExe) -or $UpdateRuntimes) {
+} elseif ((-not $SkipOllamaDownload) -and (-not (Test-Path $OllamaExe) -or $UpdateRuntimes)) {
     [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
     $zipPath = Join-Path $LogsDir "ollama-windows-amd64.zip"
     $url = "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"
@@ -64,14 +66,16 @@ if ((-not (Test-Path $OllamaExe)) -and (-not $UpdateRuntimes) -and $KitRuntimeDi
     Expand-Archive -Path $zipPath -DestinationPath $RuntimeOllamaDir -Force
     Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
     Write-Host "  [OK] Ollama runtime ready." -ForegroundColor Green
+} elseif ($SkipOllamaDownload -and -not (Test-Path $OllamaExe)) {
+    Write-Host "  [SKIP] Ollama runtime download skipped (pass without -SkipOllamaDownload if LLM chat needed)." -ForegroundColor DarkGray
 } else {
     Write-Host "  [SKIP] Ollama runtime already present." -ForegroundColor DarkGreen
 }
 
 # 3. Shared CLI tools & uv portable Python manager
 Write-Host "[3/4] Checking shared tools (sqlite3, rg, uv)..." -ForegroundColor Yellow
-$KitBin = @((Join-Path $JarvisRoot "agent\bin\sqlite3.exe"), (Join-Path $JarvisRoot "Portable_Agentic-dev-kit\agent\bin\sqlite3.exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
-$KitRg = @((Join-Path $JarvisRoot "agent\cache\opencode\bin\rg.exe"), (Join-Path $JarvisRoot "Portable_Agentic-dev-kit\agent\cache\opencode\bin\rg.exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+$KitBin = @((Join-Path $JarvisRoot "agent\bin\sqlite3.exe"), (Join-Path $JarvisRoot "modules\Portable_Agentic-dev-kit\agent\bin\sqlite3.exe"), (Join-Path $JarvisRoot "Portable_Agentic-dev-kit\agent\bin\sqlite3.exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+$KitRg = @((Join-Path $JarvisRoot "agent\cache\opencode\bin\rg.exe"), (Join-Path $JarvisRoot "modules\Portable_Agentic-dev-kit\agent\cache\opencode\bin\rg.exe"), (Join-Path $JarvisRoot "Portable_Agentic-dev-kit\agent\cache\opencode\bin\rg.exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($KitBin -and -not (Test-Path (Join-Path $ToolsDir "sqlite3.exe"))) {
     Copy-Item $KitBin (Join-Path $ToolsDir "sqlite3.exe") -Force
 }

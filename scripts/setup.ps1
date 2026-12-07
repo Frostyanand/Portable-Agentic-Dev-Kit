@@ -1,4 +1,4 @@
-﻿# Fresh-Clone Bootstrapper for Portable Ollama + OpenCode Agentic Coding Workstation
+# Fresh-Clone Bootstrapper for Portable Ollama + OpenCode Agentic Coding Workstation
 param(
     [switch]$UpdateRuntimes,
     [switch]$SkipModelPrompt
@@ -16,7 +16,9 @@ $LogsDir = Join-Path $ProjectRoot "logs"
 $WorkspaceDir = Join-Path $ProjectRoot "workspace"
 $McpWorkspaceDir = Join-Path $WorkspaceDir "mcp_tasks"
 $ParentDir = Split-Path -Parent $ProjectRoot
-$JarvisWorkspacesRoot = if (Test-Path (Join-Path $ParentDir "workspaces")) { Join-Path $ParentDir "workspaces\agentic-dev-kit" } else { "" }
+$GrandParentDir = if ($ParentDir) { Split-Path -Parent $ParentDir } else { "" }
+$OuterWsRoot = @($GrandParentDir, $ParentDir) | Where-Object { $_ -and (Test-Path (Join-Path $_ "workspaces")) } | Select-Object -First 1
+$JarvisWorkspacesRoot = if ($OuterWsRoot) { Join-Path $OuterWsRoot "workspaces\agentic-dev-kit" } else { "" }
 
 $AgentRoot = Join-Path $ProjectRoot "agent"
 $AgentBinDir = Join-Path $AgentRoot "bin"
@@ -259,9 +261,10 @@ Write-Host "  [OK] Configs initialized inside agent\config\opencode\." -Foregrou
 
 # Check & initialize Jarvis Core broker (prefer outer Jarvis core if inside Jarvis-Automation, or embedded .\core\)
 $CoreSetupCandidates = @(
+    (Join-Path $GrandParentDir "core\scripts\setup.ps1"),
     (Join-Path $ParentDir "core\scripts\setup.ps1"),
     (Join-Path $ProjectRoot "core\scripts\setup.ps1")
-)
+) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
 $CoreSetupScript = $CoreSetupCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($CoreSetupScript) {
     $CoreDir = Split-Path -Parent (Split-Path -Parent $CoreSetupScript)
