@@ -225,10 +225,10 @@ $activeWsText = @"
 
 - **Target Project Directory:** (Set automatically on launch via RUN_AGENT_USB.bat / RUN_AGENT_LOCAL.bat)
 - **Persistent Memory Directory (``PORTABLE_MEMORY_DIR``):** ``(Set automatically per target project)``
-  - ``REPO_MAP.md`` — Auto-generated symbol/file map refreshed on launch
-  - ``PLAN.md`` — High-level goal, architecture, files, step-by-step plan
-  - ``TASKS.md`` — Live task checklist
-  - ``NOTES.md`` — Bugs discovered, root causes, test commands, decisions
+  - ``REPO_MAP.md`` - Auto-generated symbol/file map refreshed on launch
+  - ``PLAN.md`` - High-level goal, architecture, files, step-by-step plan
+  - ``TASKS.md`` - Live task checklist
+  - ``NOTES.md`` - Bugs discovered, root causes, test commands, decisions
 "@
 [System.IO.File]::WriteAllText($ActiveWorkspacePath, $activeWsText, $utf8NoBom)
 

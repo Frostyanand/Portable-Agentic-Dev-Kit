@@ -599,7 +599,7 @@ function Invoke-SetupModelManager {
             } elseif ($ans -match '^[Ll]$') {
                 Write-Host "  [TIP] Download any .gguf model later, drop it into:" -ForegroundColor Cyan
                 Write-Host "        $ImportsDir" -ForegroundColor White
-                Write-Host "        Then re-run SETUP.bat — dependencies will be skipped and the new model auto-connected!" -ForegroundColor Gray
+                Write-Host "        Then re-run SETUP.bat - dependencies will be skipped and the new model auto-connected!" -ForegroundColor Gray
                 break
             } else {
                 break
