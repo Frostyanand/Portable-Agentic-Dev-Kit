@@ -124,6 +124,9 @@ function Get-AdaptiveContextLength {
     if ($isSmallCompact) {
         if ($TotalRamGB -ge 30 -or $VramGB -ge 16) { return @{ Ctx = 65536; Reason = "32+ GB RAM / 16+ GB VRAM -> extended 64K context for compact model" } }
         if ($TargetMode -eq "Agent" -and $VramGB -gt 0 -and $VramGB -lt 10 -and $TotalRamGB -lt 24) {
+            if ($FreeRamGB -gt 0 -and $FreeRamGB -lt 3.5) {
+                return @{ Ctx = 8192; Reason = "${VramGB} GB VRAM / low free RAM (${FreeRamGB} GB free) -> safe 8K context (avoids Windows paging)" }
+            }
             return @{ Ctx = 16384; Reason = "${VramGB} GB VRAM / 16 GB RAM -> GPU-resident 16K context for compact agent (q8_0 KV)" }
         }
         if ($TotalRamGB -ge 14) { return @{ Ctx = 32768; Reason = "16+ GB RAM detected -> full 32K context for compact model" } }
@@ -341,6 +344,20 @@ if ($LaunchTarget -eq "Agent") {
 }
 Write-Host " [OK]" -ForegroundColor Green
 
+function Test-SupportsDualThinkMode {
+    param([string]$Tag)
+    if ([string]::IsNullOrWhiteSpace($Tag)) { return $false }
+    if ($Tag -match "-think$") { return $false }
+    if ($Tag -match "qwen2\.5|qwen3-coder|deepseek") { return $false }
+    return ($Tag -match "^qwen3(\.5)?[:\-_]|qwen3\.5|rana|omnicoder|izumx|ornith")
+}
+
+function Test-IsUncensoredModel {
+    param([string]$Tag)
+    if ([string]::IsNullOrWhiteSpace($Tag)) { return $false }
+    return ($Tag -match "rana|abliterated|uncensored|obliterated|izumx|cyber-ornith|ornith-uncensored|heretic")
+}
+
 # 2. Discover Available Models (manifests-v2, manifests, and drop-in GGUFs)
 function Get-DiscoveredPortableModels {
     $list = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -360,7 +377,7 @@ function Get-DiscoveredPortableModels {
                 $rel = $mf.FullName.Substring($ManifestsRoot.Length).TrimStart("\/")
                 $parts = $rel -split "[\\/]"
                 if ($parts.Count -ge 4) {
-                    $tagFull = "$($parts[2]):$($parts[3])"
+                    $tagFull = if ($parts[1] -eq "library") { "$($parts[2]):$($parts[3])" } else { "$($parts[1])/$($parts[2]):$($parts[3])" }
                 } elseif ($parts.Count -ge 2) {
                     $tagFull = ($parts[0..($parts.Count - 1)]) -join ":"
                 } else {
@@ -395,7 +412,7 @@ function Get-DiscoveredPortableModels {
                     SourcePath = $mf.FullName
                 })
 
-                if ($tagFull -match "^qwen3(\.5)?:" -and $tagFull -notmatch "coder|-think") {
+                if (Test-SupportsDualThinkMode -Tag $tagFull) {
                     $thinkTag = "${tagFull}-think"
                     if (-not $seen.Contains($thinkTag)) {
                         [void]$seen.Add($thinkTag)
@@ -464,7 +481,7 @@ if ($UseCore) {
                 ThinkMode = $false
                 SourcePath = $cm.path
             })
-            if ($cm.tag -match "^qwen3(\.5)?:" -and $cm.tag -notmatch "coder|-think") {
+            if (Test-SupportsDualThinkMode -Tag $cm.tag) {
                 $thinkTag = "$($cm.tag)-think"
                 if ($coreSeen.Add($thinkTag)) {
                     $coreList.Add([PSCustomObject]@{
@@ -587,14 +604,20 @@ if ($ModelTag) {
             $num = $i + 1
             $nameCol = $m.DisplayName.PadRight(28)
             $sizeCol = $m.Size.PadRight(10)
-            $roleHint = if ($m.ThinkMode) { "[Deep Thinking + Tools]" }
+            $isUncensored = Test-IsUncensoredModel -Tag $m.Tag
+            $isDualThink = Test-SupportsDualThinkMode -Tag $m.BaseTag
+            $roleHint = if ($m.ThinkMode) {
+                            if ($isUncensored) { "[Uncensored / Deep Think + Tools]" } else { "[Deep Thinking + Tools]" }
+                        }
+                        elseif ($isUncensored -and $isDualThink) { "[Uncensored / Fast (No-Think)]" }
+                        elseif ($isUncensored) { "[Uncensored / Direct]" }
                         elseif ($m.Tag -match "^qwen3(\.5)?:" -and $m.Tag -notmatch "coder") { "[Coding / Fast (No-Think)]" }
                         elseif ($m.Tag -match "coder.*7b|7b.*coder") { "[Coding / Fast Agent]" }
                         elseif ($m.Tag -match "coder|devstral|qwen4") { "[Coding / Hybrid Agent]" }
                         elseif ($m.Tag -match "deepseek") { "[Math / Simple Q&A]" }
                         else { "[$($m.Type)]" }
 
-            $color = if ($m.Tag -match "14b|24b|30b|35b|qwen4") { "Magenta" } elseif ($m.Tag -match "7b|8b|9b|4b") { "Green" } else { "Yellow" }
+            $color = if ($isUncensored) { "Yellow" } elseif ($m.Tag -match "14b|24b|30b|35b|qwen4") { "Magenta" } elseif ($m.Tag -match "7b|8b|9b|4b") { "Green" } else { "Yellow" }
             Write-Host "  [$num] " -NoNewline -ForegroundColor White
             Write-Host "$nameCol " -NoNewline -ForegroundColor $color
             Write-Host "$sizeCol " -NoNewline -ForegroundColor Gray
@@ -614,7 +637,7 @@ if ($ModelTag) {
         $defaultIndex = 1
         if ($LaunchTarget -eq "Agent") {
             for ($i = 0; $i -lt $AvailableModels.Count; $i++) {
-                if (-not $AvailableModels[$i].ThinkMode -and $AvailableModels[$i].Tag -match "coder|qwen3\.5|qwen4|14b") {
+                if (-not $AvailableModels[$i].ThinkMode -and -not (Test-IsUncensoredModel -Tag $AvailableModels[$i].Tag) -and $AvailableModels[$i].Tag -match "coder|qwen3\.5|qwen4|14b") {
                     $defaultIndex = $i + 1
                     break
                 }
@@ -817,6 +840,13 @@ if ($UseCore) {
     $env:OLLAMA_KEEP_ALIVE = "-1"
     $env:OLLAMA_NUM_PARALLEL = if ($VramGB -ge 16) { "2" } else { "1" }
     $env:OLLAMA_MAX_LOADED_MODELS = "1"
+    $env:OLLAMA_GPU_OVERHEAD = "0"
+    $freeVramCheck = if ($HwInfo -and $HwInfo.PSObject.Properties["FreeVramGB"]) { [double]$HwInfo.FreeVramGB } else { $VramGB }
+    if ($VramGB -ge 5.5 -and $freeVramCheck -ge 5.4 -and $SelectedModel.SizeGB -gt 0 -and $SelectedModel.SizeGB -le 6.0 -and $ComputedCtx -le 16384) {
+        $env:LLAMA_ARG_FIT = "off"
+    } else {
+        $env:LLAMA_ARG_FIT_TARGET = "0"
+    }
 
     Write-Host "`nStarting Ollama server on 127.0.0.1:$Port (num_ctx=$ComputedCtx, KV=q8_0, FA=1)..." -NoNewline
 
@@ -905,7 +935,7 @@ $OrigUserProfile = $env:USERPROFILE
 
 try {
     if ($LaunchTarget -eq "Chat") {
-        $thinkModeStr = if ($SelectedModel.ThinkMode) { "Think=ON" } elseif ($RunBaseTag -match "^qwen3(\.5)?:" -and $RunBaseTag -notmatch "coder") { "Think=OFF (Fast)" } else { "Default" }
+        $thinkModeStr = if ($SelectedModel.ThinkMode) { "Think=ON" } elseif (Test-SupportsDualThinkMode -Tag $RunBaseTag) { "Think=OFF (Fast)" } else { "Default" }
         Write-Host "`n================================================================" -ForegroundColor Cyan
         Write-Host " PLAIN CHAT CLI (NO HARNESS): $($SelectedModel.DisplayName) ($ComputedCtx ctx | $thinkModeStr)" -ForegroundColor Green
         Write-Host "   /bye or Ctrl+C : Exit & stop portable server" -ForegroundColor DarkGray
@@ -915,7 +945,7 @@ try {
         $chatArgs = @("run", $RunBaseTag)
         if ($SelectedModel.ThinkMode) {
             $chatArgs += "--think=true"
-        } elseif ($RunBaseTag -match "^qwen3(\.5)?:" -and $RunBaseTag -notmatch "coder") {
+        } elseif (Test-SupportsDualThinkMode -Tag $RunBaseTag) {
             $chatArgs += "--think=false"
         }
 

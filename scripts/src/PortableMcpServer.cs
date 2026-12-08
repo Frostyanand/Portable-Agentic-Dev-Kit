@@ -836,7 +836,7 @@ namespace PortableMcp
                 ),
                 ToolDef(
                     "list_models",
-                    "List available local models from Jarvis Core (models/ index) and/or standalone portable kit manifests, with domain, size, and estimated VRAM.",
+                    "List available local models from Jarvis Core (models/ index) and/or standalone portable kit manifests, enriched with domain, size, estimated VRAM, uncensored status, and -think variant tags for routing.",
                     MakeSchema(new Dictionary<string, object>(), null)
                 ),
                 ToolDef(
@@ -848,7 +848,7 @@ namespace PortableMcp
                             { "goal", Prop("string", "Clear task instructions or /plan-task /qa /tdd-fullstack workflow goal.") },
                             { "task_id", Prop("string", "Optional task identifier (auto-generated if omitted). Used to isolate workspace/meta/tmp under workspaces/agentic-dev-kit/<task_id>/.") },
                             { "workspace", Prop("string", "Optional workspace directory. Omit or pass 'auto' in Jarvis mode to automatically provision workspaces/agentic-dev-kit/<task_id>/work/.") },
-                            { "model", Prop("string", "Model tag to request from Core/Ollama (default 'qwen3.5:9b', e.g. 'qwen2.5-coder:7b', 'qwen3.5:9b-think').") },
+                            { "model", Prop("string", "Model tag from list_models (default 'qwen3.5:9b'). Pass a base tag for fast mode or append '-think' (when supports_think=true) for deep reasoning; pass an uncensored tag when list_models marks uncensored=true.") },
                             { "use_core", EnumProp("Runtime provider mode: 'auto' (default, uses Core if available), 'core', or 'standalone'.", "auto", "core", "standalone") },
                             { "context_files", ArrayProp("Optional external or workspace file paths for read-only context reference.") },
                             { "timeout_sec", Prop("integer", "Hard timeout in seconds (default 300, max 1800).") },
@@ -974,25 +974,7 @@ namespace PortableMcp
             }
             if (models.Count == 0)
             {
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                string[] libRoots = new[]
-                {
-                    Path.Combine(_kitRoot, "models", "manifests", "registry.ollama.ai", "library"),
-                    Path.Combine(_kitRoot, "models", "manifests-v2", "ollama.com", "library")
-                };
-                foreach (var libRoot in libRoots)
-                {
-                    if (!Directory.Exists(libRoot)) continue;
-                    foreach (var modelDir in Directory.GetDirectories(libRoot))
-                    {
-                        string modelName = Path.GetFileName(modelDir);
-                        foreach (var tagFile in Directory.GetFiles(modelDir))
-                        {
-                            string tag = modelName + ":" + Path.GetFileName(tagFile);
-                            if (seen.Add(tag)) models.Add(tag);
-                        }
-                    }
-                }
+                models = ScanStandaloneManifestTags();
             }
 
             var coreHealth = JsonUtil.TryParseAny(TryHttpGet(_coreUrl + "/health", 1200)) as Dictionary<string, object>;
@@ -1033,6 +1015,89 @@ namespace PortableMcp
             return ToolResult(result, false);
         }
 
+        private static bool IsUncensoredTag(string tag)
+        {
+            if (string.IsNullOrWhiteSpace(tag)) return false;
+            string l = tag.ToLowerInvariant();
+            return l.Contains("rana") || l.Contains("abliterated") || l.Contains("uncensored") ||
+                   l.Contains("obliterated") || l.Contains("izumx") || l.Contains("ornith") ||
+                   l.Contains("heretic");
+        }
+
+        private static bool SupportsDualThinkTag(string tag)
+        {
+            if (string.IsNullOrWhiteSpace(tag)) return false;
+            string l = tag.ToLowerInvariant();
+            if (l.EndsWith("-think")) return false;
+            if (l.Contains("qwen2.5") || l.Contains("qwen3-coder") || l.Contains("deepseek")) return false;
+            return l.StartsWith("qwen3.5:") || l.StartsWith("qwen3:") || l.Contains("qwen3.5") ||
+                   l.Contains("qwen3-") || l.Contains("rana") || l.Contains("omnicoder") ||
+                   l.Contains("izumx") || l.Contains("ornith");
+        }
+
+        private static string InferModelProfile(string tag, bool uncensored)
+        {
+            string l = (tag ?? "").ToLowerInvariant();
+            if (uncensored)
+            {
+                if (l.Contains("izumx") || l.Contains("cyber")) return "uncensored-cyber";
+                if (l.Contains("omnicoder") || l.Contains("ornith")) return "uncensored-coding";
+                return "uncensored-general";
+            }
+            if (l.Contains("coder") || l.Contains("devstral") || l.Contains("qwen3.5")) return "standard-coding";
+            return "standard-general";
+        }
+
+        private static void EnrichModelMetadata(Dictionary<string, object> md)
+        {
+            if (md == null) return;
+            string tag = JsonUtil.GetStr(md, "tag", "");
+            bool unc = IsUncensoredTag(tag);
+            bool dual = SupportsDualThinkTag(tag);
+            md["uncensored"] = unc;
+            md["supports_think"] = dual;
+            md["think_tag"] = dual ? (tag + "-think") : null;
+            md["profile"] = InferModelProfile(tag, unc);
+        }
+
+        private List<string> ScanStandaloneManifestTags()
+        {
+            var list = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] mRoots = new[]
+            {
+                Path.Combine(_kitRoot, "models", "manifests-v2"),
+                Path.Combine(_kitRoot, "models", "manifests")
+            };
+            foreach (var mRoot in mRoots)
+            {
+                if (!Directory.Exists(mRoot)) continue;
+                foreach (var mf in Directory.GetFiles(mRoot, "*", SearchOption.AllDirectories))
+                {
+                    if (mf.EndsWith("schema.json", StringComparison.OrdinalIgnoreCase)) continue;
+                    string rel = mf.Substring(mRoot.Length).TrimStart('\\', '/');
+                    var parts = rel.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
+                    string tag = parts.Length >= 4
+                        ? (string.Equals(parts[1], "library", StringComparison.OrdinalIgnoreCase)
+                            ? (parts[2] + ":" + parts[3])
+                            : (parts[1] + "/" + parts[2] + ":" + parts[3]))
+                        : (parts.Length >= 2 ? string.Join(":", parts) : Path.GetFileName(mf));
+                    if (seen.Add(tag)) list.Add(tag);
+                }
+            }
+            string importsDir = Path.Combine(_kitRoot, "models", "imports");
+            if (Directory.Exists(importsDir))
+            {
+                foreach (var gf in Directory.GetFiles(importsDir, "*.gguf"))
+                {
+                    string stem = Regex.Replace(Path.GetFileNameWithoutExtension(gf).ToLowerInvariant(), @"[^a-z0-9_\-\.]", "-").Trim('-');
+                    string t = "custom-" + stem;
+                    if (seen.Add(t)) list.Add(t);
+                }
+            }
+            return list;
+        }
+
         private Dictionary<string, object> ToolListModels(Dictionary<string, object> args)
         {
             var outMap = new Dictionary<string, object>
@@ -1045,7 +1110,20 @@ namespace PortableMcp
             if (coreModels != null)
             {
                 outMap["source"] = "core";
-                outMap["models"] = coreModels.ContainsKey("models") ? coreModels["models"] : new object[0];
+                var rawModels = coreModels.ContainsKey("models") ? coreModels["models"] as object[] : null;
+                if (rawModels != null)
+                {
+                    foreach (var item in rawModels)
+                    {
+                        var md = item as Dictionary<string, object>;
+                        if (md != null) EnrichModelMetadata(md);
+                    }
+                    outMap["models"] = rawModels;
+                }
+                else
+                {
+                    outMap["models"] = new object[0];
+                }
                 outMap["domains"] = coreModels.ContainsKey("domains") ? coreModels["domains"] : new object[0];
                 return ToolResult(outMap, false);
             }
@@ -1057,44 +1135,40 @@ namespace PortableMcp
                 if (scanObj != null)
                 {
                     outMap["source"] = "core_scan_cli";
-                    outMap["models"] = scanObj.ContainsKey("models") ? scanObj["models"] : new object[0];
+                    var rawModels = scanObj.ContainsKey("models") ? scanObj["models"] as object[] : null;
+                    if (rawModels != null)
+                    {
+                        foreach (var item in rawModels)
+                        {
+                            var md = item as Dictionary<string, object>;
+                            if (md != null) EnrichModelMetadata(md);
+                        }
+                        outMap["models"] = rawModels;
+                    }
+                    else
+                    {
+                        outMap["models"] = new object[0];
+                    }
                     outMap["domains"] = scanObj.ContainsKey("domains") ? scanObj["domains"] : new object[0];
                     return ToolResult(outMap, false);
                 }
             }
 
-            var standalone = new List<string>();
-            var standaloneSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            string[] libRoots = new[]
+            var standaloneTags = ScanStandaloneManifestTags();
+            var standaloneEntries = new List<Dictionary<string, object>>();
+            foreach (var t in standaloneTags)
             {
-                Path.Combine(_kitRoot, "models", "manifests", "registry.ollama.ai", "library"),
-                Path.Combine(_kitRoot, "models", "manifests-v2", "ollama.com", "library")
-            };
-            foreach (var libRoot in libRoots)
-            {
-                if (!Directory.Exists(libRoot)) continue;
-                foreach (var modelDir in Directory.GetDirectories(libRoot))
+                var md = new Dictionary<string, object>
                 {
-                    string modelName = Path.GetFileName(modelDir);
-                    foreach (var tagFile in Directory.GetFiles(modelDir))
-                    {
-                        string t = modelName + ":" + Path.GetFileName(tagFile);
-                        if (standaloneSeen.Add(t)) standalone.Add(t);
-                    }
-                }
-            }
-            string importsDir = Path.Combine(_kitRoot, "models", "imports");
-            if (Directory.Exists(importsDir))
-            {
-                foreach (var gf in Directory.GetFiles(importsDir, "*.gguf"))
-                {
-                    string stem = Regex.Replace(Path.GetFileNameWithoutExtension(gf).ToLowerInvariant(), @"[^a-z0-9_\-\.]", "-").Trim('-');
-                    string t = "custom-" + stem;
-                    if (standaloneSeen.Add(t)) standalone.Add(t);
-                }
+                    { "tag", t },
+                    { "domain", "agentic-coding" },
+                    { "format", "ollama" }
+                };
+                EnrichModelMetadata(md);
+                standaloneEntries.Add(md);
             }
             outMap["source"] = "standalone";
-            outMap["models"] = standalone;
+            outMap["models"] = standaloneEntries.ToArray();
             return ToolResult(outMap, false);
         }
 

@@ -306,8 +306,7 @@ namespace PortableOllama
 
             string lowerBaseModel = baseModelName.ToLowerInvariant();
             bool isDeepSeekR1 = lowerBaseModel.Contains("deepseek-r1");
-            bool isDualThinkQwen = (lowerBaseModel.StartsWith("qwen3.5:") || lowerBaseModel.StartsWith("qwen3:")) &&
-                                   !lowerBaseModel.Contains("coder");
+            bool isDualThinkQwen = IsDualThinkModel(lowerBaseModel);
 
             if (!isDeepSeekR1)
             {
@@ -832,6 +831,21 @@ namespace PortableOllama
                 outStream.Flush();
                 firstRealChunkSent = true;
             }
+        }
+
+        private static bool IsDualThinkModel(string lowerBaseModel)
+        {
+            if (string.IsNullOrEmpty(lowerBaseModel)) return false;
+            if (lowerBaseModel.Contains("qwen2.5") || lowerBaseModel.Contains("qwen3-coder") || lowerBaseModel.Contains("deepseek"))
+                return false;
+            return lowerBaseModel.StartsWith("qwen3.5:") ||
+                   lowerBaseModel.StartsWith("qwen3:") ||
+                   lowerBaseModel.Contains("qwen3.5") ||
+                   lowerBaseModel.Contains("qwen3-") ||
+                   lowerBaseModel.Contains("rana") ||
+                   lowerBaseModel.Contains("omnicoder") ||
+                   lowerBaseModel.Contains("izumx") ||
+                   lowerBaseModel.Contains("ornith");
         }
 
         private static bool IsBackgroundUtilityPrompt(Dictionary<string, object> reqJson)

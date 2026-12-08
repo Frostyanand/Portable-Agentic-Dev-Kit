@@ -200,7 +200,7 @@ function Get-CuratedModelCatalog {
             FileName = "Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf"
             TemplateType = "auto"
         },
-        [PSCustomObject]@{
+                [PSCustomObject]@{
             Index = 10
             Tag = "qwen4:latest"
             Name = "Qwen4 35B-A3B MoE (Dec 2026 Flagship)"
@@ -208,9 +208,80 @@ function Get-CuratedModelCatalog {
             MinRamGB = 48
             RecVramGB = 36
             Role = "Flagship 1M-Ctx Workstation Hybrid MoE"
+            Category = "Standard"
             Method = "OllamaPull"
             Url = "https://ollama.com/library/qwen4"
             FileName = ""
+            TemplateType = "auto"
+        },
+        [PSCustomObject]@{
+            Index = 11
+            Tag = "qwen3.5-rana:9b"
+            Name = "Qwen3.5-9B RANA Abliterated (Q4_K_M)"
+            SizeGB = 5.24
+            MinRamGB = 12
+            RecVramGB = 8
+            Role = "[Uncensored] General Coding + Tools (RANA Ablation)"
+            Category = "Uncensored"
+            Method = "HF"
+            Url = "https://huggingface.co/abliterant/Qwen3.5-9B-RANA-abliterated-GGUF/resolve/main/Qwen3.5-9B-RANA-abliterated-Q4_K_M.gguf?download=true"
+            FileName = "Qwen3.5-9B-RANA-abliterated-Q4_K_M.gguf"
+            TemplateType = "auto"
+        },
+        [PSCustomObject]@{
+            Index = 12
+            Tag = "omnicoder-abliterated:9b"
+            Name = "Huihui OmniCoder 9B Abliterated (Q4_K_M)"
+            SizeGB = 5.24
+            MinRamGB = 12
+            RecVramGB = 8
+            Role = "[Uncensored] Agentic Coding Specialist (425K OpenCode Traj)"
+            Category = "Uncensored"
+            Method = "HF"
+            Url = "https://huggingface.co/mradermacher/Huihui-OmniCoder-9B-abliterated-GGUF/resolve/main/Huihui-OmniCoder-9B-abliterated.Q4_K_M.gguf?download=true"
+            FileName = "Huihui-OmniCoder-9B-abliterated.Q4_K_M.gguf"
+            TemplateType = "auto"
+        },
+        [PSCustomObject]@{
+            Index = 13
+            Tag = "izumxai-v6:9b"
+            Name = "IzumxAI 9B v6 Cyber-Abliterated (Q4_K_M)"
+            SizeGB = 5.24
+            MinRamGB = 12
+            RecVramGB = 8
+            Role = "[Uncensored] Cybersecurity / Tool-Use Specialist"
+            Category = "Uncensored"
+            Method = "HF"
+            Url = "https://huggingface.co/Izumx/IzumxAI-9B-v6/resolve/main/izumxai-9b-v6-Q4_K_M.gguf?download=true"
+            FileName = "izumxai-9b-v6-Q4_K_M.gguf"
+            TemplateType = "auto"
+        },
+        [PSCustomObject]@{
+            Index = 14
+            Tag = "ornith-uncensored:9b"
+            Name = "Ornith 1.5 9B Uncensored (vonvonhero Q4_K_M)"
+            SizeGB = 5.24
+            MinRamGB = 12
+            RecVramGB = 8
+            Role = "[Uncensored] SWE/Terminal Coding Challenger"
+            Category = "Uncensored"
+            Method = "HF"
+            Url = "https://huggingface.co/vonvonhero/Ornith-1.5-9B-Uncensored-GGUF/resolve/main/Ornith-1.5-9B-Uncensored-Q4_K_M.gguf?download=true"
+            FileName = "Ornith-1.5-9B-Uncensored-Q4_K_M.gguf"
+            TemplateType = "auto"
+        },
+        [PSCustomObject]@{
+            Index = 15
+            Tag = "cyber-ornith:9b"
+            Name = "Cyber-Ornith 1.5 9B Obliterated v3 (Q4_K_M)"
+            SizeGB = 5.24
+            MinRamGB = 12
+            RecVramGB = 8
+            Role = "[Uncensored] Cyber / CLI / Function-Calling Specialist"
+            Category = "Uncensored"
+            Method = "HF"
+            Url = "https://huggingface.co/DuoNeural/Cyber-Ornith-1.5-9B-OBLITERATED-GGUF/resolve/main/Cyber-Ornith-1.5-9B-OBLITERATED-Q4_K_M.gguf?download=true"
+            FileName = "Cyber-Ornith-1.5-9B-OBLITERATED-Q4_K_M.gguf"
             TemplateType = "auto"
         }
     )
@@ -223,7 +294,10 @@ function Get-InstalledModelTagsSet {
         Get-ChildItem -Path $root -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch "schema\.json" } | ForEach-Object {
             $rel = $_.FullName.Substring($root.Length).TrimStart("\/")
             $parts = $rel -split "[\\/]"
-            if ($parts.Count -ge 4) { [void]$set.Add("$($parts[2]):$($parts[3])") }
+            if ($parts.Count -ge 4) {
+                $tag = if ($parts[1] -eq "library") { "$($parts[2]):$($parts[3])" } else { "$($parts[1])/$($parts[2]):$($parts[3])" }
+                [void]$set.Add($tag)
+            }
             elseif ($parts.Count -ge 2) { [void]$set.Add(($parts[0..($parts.Count - 1)]) -join ":") }
         }
     }
@@ -413,12 +487,17 @@ function Invoke-InteractiveModelCatalog {
     $installed = Get-InstalledModelTagsSet
 
     Write-Host "`n========================================================================" -ForegroundColor Cyan
-    Write-Host "        TOP 10 RECOMMENDED PORTABLE MODELS (HUGGINGFACE / OLLAMA)       " -ForegroundColor Green
+    Write-Host "      CURATED PORTABLE MODEL CATALOG (STANDARD + UNCENSORED LAB)       " -ForegroundColor Green
     Write-Host "========================================================================" -ForegroundColor Cyan
     Write-Host " Detected Hardware: RAM=${TotalRamGB} GB | GPU VRAM=${VramGB} GB" -ForegroundColor DarkGray
     Write-Host "------------------------------------------------------------------------" -ForegroundColor DarkGray
 
+    $printedUncensoredHeader = $false
     foreach ($c in $catalog) {
+        if ($c.PSObject.Properties['Category'] -and $c.Category -eq "Uncensored" -and -not $printedUncensoredHeader) {
+            Write-Host " --- Uncensored / Abliterated Research & Security Lab Models ---" -ForegroundColor Magenta
+            $printedUncensoredHeader = $true
+        }
         $isInst = $installed.Contains($c.Tag)
         $fitBadge = if ($isInst) { "[Installed]" }
                     elseif ($VramGB -ge $c.RecVramGB) { "[Fits GPU]" }
@@ -445,7 +524,7 @@ function Invoke-InteractiveModelCatalog {
     Write-Host "  [B] Back / Cancel" -ForegroundColor DarkGray
     Write-Host "========================================================================" -ForegroundColor Cyan
 
-    $pick = (Read-Host "Choose model to download [1-10, C, B]").Trim()
+    $pick = (Read-Host "Choose model to download [1-$($catalog.Count), C, B]").Trim()
     if ([string]::IsNullOrWhiteSpace($pick) -or $pick -match '^[Bb]$') { return $null }
 
     if ($pick -match '^[Cc]$') {
