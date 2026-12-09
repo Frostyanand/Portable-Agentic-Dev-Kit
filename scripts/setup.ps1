@@ -223,7 +223,7 @@ $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $activeWsText = @"
 # Active Portable Workspace Context
 
-- **Target Project Directory:** (Set automatically on launch via RUN_AGENT_USB.bat / RUN_AGENT_LOCAL.bat)
+- **Target Project Directory:** (Set automatically on launch via RUN_AGENT_LOCAL.bat)
 - **Persistent Memory Directory (``PORTABLE_MEMORY_DIR``):** ``(Set automatically per target project)``
   - ``REPO_MAP.md`` - Auto-generated symbol/file map refreshed on launch
   - ``PLAN.md`` - High-level goal, architecture, files, step-by-step plan
@@ -304,4 +304,4 @@ $checkOk = if ($SkipModelPrompt -or $installedSet.Count -eq 0) { & $checkScript 
 if (-not $checkOk) {
     Write-Host "Setup verification reported an action item above." -ForegroundColor Yellow
 }
-Write-Host "`nSetup complete! Launch Standalone via RUN_AGENT_LOCAL.bat / RUN_LOCAL.bat or MCP+Core via MCP_SERVER.bat." -ForegroundColor Green
+Write-Host "`nSetup complete! Launch Standalone via RUN_AGENT_LOCAL.bat / RUN_CHAT.bat or MCP+Core via MCP_SERVER.bat." -ForegroundColor Green

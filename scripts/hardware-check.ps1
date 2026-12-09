@@ -41,6 +41,7 @@ foreach ($gpu in $GpuControllers) {
 $NvidiaSmiFound = $false
 $SmiOutput = ""
 $VramMB = 0
+$FreeVramMB = 0
 $NvidiaDriverVersion = ""
 $GpuName = ""
 
@@ -51,16 +52,30 @@ if ($NvidiaGpu) {
 
 # Check nvidia-smi
 $SmiCmd = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+if (-not $SmiCmd) {
+    $sysSmi = Join-Path $env:SystemRoot "System32\nvidia-smi.exe"
+    $pfSmi = Join-Path $env:ProgramFiles "NVIDIA Corporation\NVSMI\nvidia-smi.exe"
+    if (Test-Path $sysSmi) { $SmiCmd = $sysSmi }
+    elseif (Test-Path $pfSmi) { $SmiCmd = $pfSmi }
+}
 if ($SmiCmd) {
     $NvidiaSmiFound = $true
     try {
-        $SmiQuery = & nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader,nounits 2>$null
+        $smiExe = if ($SmiCmd -is [string]) { $SmiCmd } else { $SmiCmd.Source }
+        $SmiQuery = & $smiExe --query-gpu=name,driver_version,memory.total,memory.free --format=csv,noheader,nounits 2>$null
         if ($SmiQuery) {
-            $Parts = $SmiQuery -split ','
-            if ($Parts.Count -ge 3) {
+            $firstLine = ($SmiQuery -split "`r?`n" | Where-Object { $_ -and $_.Trim() } | Select-Object -First 1)
+            $Parts = $firstLine -split ','
+            if ($Parts.Count -ge 4) {
                 $GpuName = $Parts[0].Trim()
                 $NvidiaDriverVersion = $Parts[1].Trim()
                 $VramMB = [int]$Parts[2].Trim()
+                $FreeVramMB = [int]$Parts[3].Trim()
+            } elseif ($Parts.Count -ge 3) {
+                $GpuName = $Parts[0].Trim()
+                $NvidiaDriverVersion = $Parts[1].Trim()
+                $VramMB = [int]$Parts[2].Trim()
+                $FreeVramMB = $VramMB
             }
         }
     } catch {
@@ -71,9 +86,11 @@ if ($SmiCmd) {
 if ($VramMB -eq 0 -and $NvidiaGpu -and $NvidiaGpu.AdapterRAM) {
     # WMI AdapterRAM is 32-bit unsigned and caps at 4GB for modern GPUs, but gives a hint
     $VramMB = [math]::Round($NvidiaGpu.AdapterRAM / 1MB, 0)
+    $FreeVramMB = $VramMB
 }
 
 $VramGB = [math]::Round($VramMB / 1024, 2)
+$FreeVramGB = [math]::Round($FreeVramMB / 1024, 2)
 
 # Evaluate suitability for Qwen 2.5 Coder 14B (~9.0 GB weights + KV cache)
 # Ideal: >= 16 GB System RAM (if CPU), >= 12 GB VRAM (for full GPU offload), or 6-8 GB VRAM (partial offload)
@@ -105,6 +122,9 @@ $Result = [PSCustomObject]@{
     NvidiaGpuName = if ($GpuName) { $GpuName } else { "None detected" }
     NvidiaDriverVersion = if ($NvidiaDriverVersion) { $NvidiaDriverVersion } else { "N/A" }
     NvidiaVramGB = $VramGB
+    FreeVramGB = $FreeVramGB
+    NvidiaVramMB = $VramMB
+    FreeVramMB = $FreeVramMB
     NvidiaSmiAccessible = $NvidiaSmiFound
     GpuAccelerationStatus = $GpuAccelerationStatus
     MemoryWarning = $MemoryWarning

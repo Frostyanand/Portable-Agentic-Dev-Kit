@@ -8,7 +8,7 @@
     persistent project memory in agent\workspace_memory, and launches either Plain Chat CLI
     or the full offline OpenCode Agentic Coding CLI.
 .PARAMETER Mode
-    Execution mode: "USB" or "LOCAL" (default: "LOCAL").
+    Execution mode: "LOCAL" (default: "LOCAL").
 .PARAMETER LaunchTarget
     Launch mode: "Chat" (plain ollama CLI without harness) or "Agent" (full OpenCode harness).
 .PARAMETER ModelTag
@@ -26,7 +26,7 @@
 #>
 [CmdletBinding()]
 param (
-    [ValidateSet("USB", "LOCAL")]
+    [ValidateSet("LOCAL")]
     [string]$Mode = "LOCAL",
     [ValidateSet("Chat", "Agent")]
     [string]$LaunchTarget = "Chat",
@@ -40,6 +40,9 @@ param (
     [switch]$KeepWarmOnExit,
     [ValidateSet("Auto", "Core", "Standalone")]
     [string]$RuntimeProvider = "Auto",
+    [ValidateSet("auto", "gpu", "gpu_cpu_offload", "cpu_ram", "wait")]
+    [string]$RuntimePreference = "auto",
+    [int]$WaitTimeoutSec = 30,
     [string]$CoreUrl = "http://127.0.0.1:11440",
     [string]$MemoryDirOverride = "",
     [string]$TempDirOverride = "",
@@ -52,6 +55,9 @@ $LaunchStartUtc = (Get-Date).ToUniversalTime().ToString("o")
 $OpenCodeExitCode = 0
 $CoreLease = $null
 $ProxyProcessStarted = $null
+$ExecutionMode = "standalone"
+$RuntimeTierReason = ""
+$LastSessionError = ""
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectRoot = (Resolve-Path "$ScriptDir\..").Path
@@ -70,12 +76,15 @@ if ([string]::IsNullOrWhiteSpace($TempDirOverride) -and $env:PORTABLE_TEMP_DIR_O
     $TempDirOverride = $env:PORTABLE_TEMP_DIR_OVERRIDE
 }
 if ($env:JARVIS_CORE_URL) { $CoreUrl = $env:JARVIS_CORE_URL }
+if ($env:JARVIS_RUNTIME_PREFERENCE -and $RuntimePreference -eq "auto") { $RuntimePreference = $env:JARVIS_RUNTIME_PREFERENCE }
 
 $UseCore = $false
 if ($RuntimeProvider -eq "Core") {
     $UseCore = $true
 } elseif ($RuntimeProvider -eq "Auto") {
     if ($env:JARVIS_USE_CORE -eq "1" -and $JarvisCoreExe) {
+        $UseCore = $true
+    } elseif ($JarvisCoreExe) {
         $UseCore = $true
     } else {
         try {
@@ -86,6 +95,10 @@ if ($RuntimeProvider -eq "Core") {
 }
 $CoreUrl = $CoreUrl.TrimEnd('/')
 $RuntimeExe = Join-Path $ProjectRoot "runtime\ollama.exe"
+if (-not (Test-Path $RuntimeExe) -and $JarvisCoreExe) {
+    $CoreOllamaCandidate = Join-Path (Split-Path -Parent (Split-Path -Parent $JarvisCoreExe)) "runtime\ollama\ollama.exe"
+    if (Test-Path $CoreOllamaCandidate) { $RuntimeExe = $CoreOllamaCandidate }
+}
 $ModelsDir = Join-Path $ProjectRoot "models"
 $ImportsDir = Join-Path $ModelsDir "imports"
 $LogsDir = Join-Path $ProjectRoot "logs"
@@ -124,13 +137,11 @@ function Get-AdaptiveContextLength {
     if ($isSmallCompact) {
         if ($TotalRamGB -ge 30 -or $VramGB -ge 16) { return @{ Ctx = 65536; Reason = "32+ GB RAM / 16+ GB VRAM -> extended 64K context for compact model" } }
         if ($TargetMode -eq "Agent" -and $VramGB -gt 0 -and $VramGB -lt 10 -and $TotalRamGB -lt 24) {
-            if ($FreeRamGB -gt 0 -and $FreeRamGB -lt 3.5) {
-                return @{ Ctx = 8192; Reason = "${VramGB} GB VRAM / low free RAM (${FreeRamGB} GB free) -> safe 8K context (avoids Windows paging)" }
-            }
-            return @{ Ctx = 16384; Reason = "${VramGB} GB VRAM / 16 GB RAM -> GPU-resident 16K context for compact agent (q8_0 KV)" }
+            return @{ Ctx = 16384; Reason = "${VramGB} GB VRAM / ${TotalRamGB} GB RAM -> 16K context for compact agent (q8_0 KV, avoids premature compaction)" }
         }
         if ($TotalRamGB -ge 14) { return @{ Ctx = 32768; Reason = "16+ GB RAM detected -> full 32K context for compact model" } }
-        return @{ Ctx = 16384; Reason = "Low RAM (<14 GB) -> safe 16K context for compact model" }
+        if ($TotalRamGB -ge 10 -or $VramGB -ge 5) { return @{ Ctx = 16384; Reason = "10+ GB RAM / 5+ GB VRAM -> safe 16K context for compact agent" } }
+        return @{ Ctx = 8192; Reason = "Constrained RAM (<10 GB) & low VRAM -> 8K context for compact model" }
     }
 
     if ($isLarge24Plus) {
@@ -241,7 +252,7 @@ print(json.dumps(out))
 
     $count = 0
     foreach ($f in $allFiles) {
-        if ($count -ge 80 -or $lines.Count -ge 160) {
+        if ($count -ge 60 -or $lines.Count -ge 100) {
             $lines.Add("- ... ($($allFiles.Count - $count) more file(s) omitted; use glob/grep to inspect)")
             break
         }
@@ -294,13 +305,6 @@ if ($LaunchTarget -eq "Agent") {
 Write-Host "Root:    $ProjectRoot" -ForegroundColor Gray
 Write-Host ""
 
-if ($Mode -eq "USB") {
-    Write-Host "[NOTICE] Running directly from USB storage." -ForegroundColor Yellow
-    Write-Host "         Initial model loading may be slower due to USB read speeds." -ForegroundColor DarkYellow
-    Write-Host "         Copy this folder to an internal SSD for faster inference." -ForegroundColor DarkYellow
-    Write-Host ""
-}
-
 # 1. Validate Runtimes
 Write-Host "Checking runtimes ($(if ($UseCore) { 'Jarvis Core' } else { 'Standalone Portable' }))..." -NoNewline
 if ($UseCore) {
@@ -310,17 +314,31 @@ if ($UseCore) {
         if ($hc -and $hc.ok) { $coreAlive = $true }
     } catch {}
     if (-not $coreAlive) {
-        if (-not (Test-Path $JarvisCoreExe)) {
-            Write-Host " [FAILED]" -ForegroundColor Red
-            throw "Core runtime requested, but jarvis-core.exe not found at: $JarvisCoreExe"
-        }
-        $ensureOut = & $JarvisCoreExe ensure --port 11440 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host " [FAILED]" -ForegroundColor Red
-            throw "Failed to start Jarvis Core daemon: $ensureOut"
+        if (-not $JarvisCoreExe -or -not (Test-Path $JarvisCoreExe)) {
+            if ($RuntimeProvider -eq "Auto" -and (Test-Path $RuntimeExe)) {
+                Write-Host " [Core missing -> Standalone fallback]" -ForegroundColor Yellow
+                $UseCore = $false
+            } else {
+                Write-Host " [FAILED]" -ForegroundColor Red
+                throw "Core runtime requested, but jarvis-core.exe not found."
+            }
+        } else {
+            $corePort = 11440
+            if ($CoreUrl -match ":(\d+)$") { $corePort = [int]$Matches[1] }
+            $ensureOut = & $JarvisCoreExe ensure --port $corePort 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                if ($RuntimeProvider -eq "Auto" -and (Test-Path $RuntimeExe)) {
+                    Write-Host " [Core offline -> Standalone fallback]" -ForegroundColor Yellow
+                    $UseCore = $false
+                } else {
+                    Write-Host " [FAILED]" -ForegroundColor Red
+                    throw "Failed to start Jarvis Core daemon: $ensureOut"
+                }
+            }
         }
     }
-} else {
+}
+if (-not $UseCore) {
     if (-not (Test-Path $RuntimeExe)) {
         Write-Host " [FAILED]" -ForegroundColor Red
         Write-Host "`nError: Portable Ollama runtime was not found at: $RuntimeExe" -ForegroundColor Red
@@ -462,6 +480,9 @@ $AvailableModels = $null
 if ($UseCore) {
     try {
         $coreModelsResp = Invoke-RestMethod -Uri "$CoreUrl/v1/models" -TimeoutSec 5 -ErrorAction Stop
+        if (-not $coreModelsResp -or -not $coreModelsResp.models -or $coreModelsResp.models.Count -eq 0) {
+            try { $coreModelsResp = Invoke-RestMethod -Uri "$CoreUrl/v1/models/scan" -Method Post -ContentType "application/json" -Body "{}" -TimeoutSec 10 -ErrorAction Stop } catch {}
+        }
         $coreList = [System.Collections.Generic.List[PSCustomObject]]::new()
         $coreSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($cm in $coreModelsResp.models) {
@@ -778,7 +799,9 @@ if ($LaunchTarget -eq "Agent") {
   - Task checklist: ``$TasksFile``
   - Notes & bug log: ``$NotesFile``
 
-Always read ``$RepoMapFile`` at the start of unfamiliar tasks for exact paths and symbol signatures, and keep checklist/plan/notes updated inside ``$MemoryDir``.
+Rules:
+- For casual greetings (e.g. "hi", "hello") or simple general questions, reply directly in 1-2 sentences WITHOUT reading memory/repo files.
+- Only read ``$RepoMapFile`` at the start of an actual coding, debugging, or planning task, and keep checklist/plan/notes updated inside ``$MemoryDir``.
 "@
     $ActiveWorkspaceContent | Set-Content -Path $ActiveWorkspacePath -Encoding utf8
 
@@ -792,7 +815,40 @@ Always read ``$RepoMapFile`` at the start of unfamiliar tasks for exact paths an
 $RunBaseTag = if ($SelectedModel.BaseTag) { $SelectedModel.BaseTag } else { $SelectedModel.Tag }
 $UpstreamOllamaUrl = "http://127.0.0.1:$Port"
 $ServerStartedByUs = $false
+$OrigHome = $env:HOME
+$OrigUserProfile = $env:USERPROFILE
+$OrigTemp = $env:TEMP
+$OrigTmp = $env:TMP
+$OrigPath = $env:PATH
 
+function Invoke-CoreAcquireRequest {
+    param([string]$Url, [hashtable]$Payload, [int]$TimeoutMs = 95000)
+    $json = $Payload | ConvertTo-Json -Compress
+    $req = [System.Net.HttpWebRequest]::Create($Url)
+    $req.Method = "POST"
+    $req.ContentType = "application/json; charset=utf-8"
+    $req.Timeout = $TimeoutMs
+    $req.Proxy = $null
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+    $req.ContentLength = $bytes.Length
+    $s = $req.GetRequestStream(); $s.Write($bytes, 0, $bytes.Length); $s.Close()
+    try {
+        $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+        $txt = $sr.ReadToEnd(); $sr.Close()
+        return @{ status = [int]$resp.StatusCode; body = ($txt | ConvertFrom-Json); raw = $txt }
+    } catch [System.Net.WebException] {
+        $resp = [System.Net.HttpWebResponse]$_.Exception.Response
+        if (-not $resp) { throw }
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+        $txt = $sr.ReadToEnd(); $sr.Close()
+        $parsed = $null
+        try { $parsed = $txt | ConvertFrom-Json } catch {}
+        return @{ status = [int]$resp.StatusCode; body = $parsed; raw = $txt }
+    }
+}
+
+try {
 if ($UseCore) {
     # Auto-ensure Jarvis Core daemon is running when binary is present
     if ($JarvisCoreExe -and (Test-Path $JarvisCoreExe)) {
@@ -804,8 +860,8 @@ if ($UseCore) {
             $null = & $JarvisCoreExe ensure --port $corePort 2>&1
         }
     }
-    Write-Host "`nRequesting runtime lease from Jarvis Core ($CoreUrl) for '$RunBaseTag'..." -NoNewline
-    $leaseReq = @{
+    Write-Host "`nRequesting runtime lease from Jarvis Core ($CoreUrl) for '$RunBaseTag' (pref=$RuntimePreference)..." -NoNewline
+    $reqPayload = @{
         module = "agentic-dev-kit"
         engine = "ollama"
         model = $SelectedModel.Tag
@@ -816,39 +872,116 @@ if ($UseCore) {
         flash_attention = $true
         num_parallel = $(if ($VramGB -ge 16) { 2 } else { 1 })
         priority = 60
-        ttl_sec = 900
-    } | ConvertTo-Json -Compress
-    $CoreLease = Invoke-RestMethod -Uri "$CoreUrl/v1/runtime/acquire" -Method Post -ContentType "application/json" -Body $leaseReq -TimeoutSec 75 -ErrorAction Stop
-    if (-not $CoreLease.ok) {
-        Write-Host " [FAILED]" -ForegroundColor Red
-        throw "Jarvis Core failed to acquire runtime: $($CoreLease | ConvertTo-Json -Compress)"
+        ttl_sec = $(if ($LaunchTarget -eq "Chat" -and -not $Prompt) { 3600 } else { 900 })
+        runtime_preference = $RuntimePreference
+        allow_gpu_cpu_offload = $true
+        allow_cpu_fallback = ($RuntimePreference -ne "gpu")
+        wait_timeout_sec = $(if ($RuntimePreference -eq "wait") { [math]::Max(15, $WaitTimeoutSec) } else { 0 })
     }
-    $UpstreamOllamaUrl = $CoreLease.endpoint_url
-    $Port = [int]$CoreLease.port
-    $ComputedCtx = [int]$CoreLease.num_ctx
-    $env:OLLAMA_HOST = "127.0.0.1:$Port"
-    $env:OLLAMA_MODELS = $CoreLease.models_dir
-    $env:NO_PROXY = "127.0.0.1,localhost"
-    Write-Host " [LEASED $($CoreLease.lease_id) @ $UpstreamOllamaUrl, ctx=$ComputedCtx]" -ForegroundColor Green
-} else {
+
+    $acqRes = $null
+    try {
+        $acqRes = Invoke-CoreAcquireRequest -Url "$CoreUrl/v1/runtime/acquire" -Payload $reqPayload -TimeoutMs (([math]::Max(75, $WaitTimeoutSec + 65)) * 1000)
+    } catch {
+        if ($RuntimeProvider -eq "Auto" -and (Test-Path $RuntimeExe)) {
+            Write-Host " [Core unreachable -> Standalone fallback]" -ForegroundColor Yellow
+            $UseCore = $false
+        } else {
+            Write-Host " [FAILED]" -ForegroundColor Red
+            throw "Failed contacting Jarvis Core at ${CoreUrl}: $_"
+        }
+    }
+
+    if ($UseCore -and $acqRes -and $acqRes.status -eq 409) {
+        $errCode = if ($acqRes.body -and $acqRes.body.code) { $acqRes.body.code } else { "conflict" }
+        $errMsg = if ($acqRes.body -and $acqRes.body.error) { $acqRes.body.error } else { $acqRes.raw }
+        Write-Host " [GPU BUSY: $errCode]" -ForegroundColor Yellow
+        Write-Host "  $errMsg" -ForegroundColor DarkYellow
+
+        $retryPref = ""
+        if (-not $Prompt) {
+            Write-Host "  Choose fallback: [C] Run on CPU + RAM (default) | [W] Wait ${WaitTimeoutSec}s for GPU | [S] Standalone | [Q] Cancel" -ForegroundColor Cyan
+            $fbChoice = (Read-Host "  Selection [C/W/S/Q, Default: C]").Trim().ToUpperInvariant()
+            if ($fbChoice -eq "Q") { throw "Cancelled by user ($errCode)." }
+            elseif ($fbChoice -eq "W") { $retryPref = "wait" }
+            elseif ($fbChoice -eq "S" -and (Test-Path $RuntimeExe)) { $UseCore = $false }
+            else { $retryPref = "cpu_ram" }
+        } else {
+            $retryPref = "cpu_ram"
+        }
+
+        if ($UseCore -and $retryPref) {
+            $reqPayload["runtime_preference"] = $retryPref
+            $reqPayload["allow_cpu_fallback"] = $true
+            $reqPayload["wait_timeout_sec"] = if ($retryPref -eq "wait") { [math]::Max(15, $WaitTimeoutSec) } else { 0 }
+            $acqRes = Invoke-CoreAcquireRequest -Url "$CoreUrl/v1/runtime/acquire" -Payload $reqPayload -TimeoutMs (([math]::Max(75, $WaitTimeoutSec + 65)) * 1000)
+        }
+    }
+
+    if ($UseCore) {
+        if (-not $acqRes -or $acqRes.status -ne 200 -or -not $acqRes.body -or -not $acqRes.body.ok) {
+            $errDetail = if ($acqRes -and $acqRes.body -and $acqRes.body.error) { $acqRes.body.error } elseif ($acqRes) { $acqRes.raw } else { "Unknown error" }
+            if ($RuntimeProvider -eq "Auto" -and (Test-Path $RuntimeExe)) {
+                Write-Host " [Core error -> Standalone fallback: $errDetail]" -ForegroundColor Yellow
+                $UseCore = $false
+            } else {
+                Write-Host " [FAILED]" -ForegroundColor Red
+                throw "Jarvis Core failed to acquire runtime: $errDetail"
+            }
+        } else {
+            $CoreLease = $acqRes.body
+            $UpstreamOllamaUrl = $CoreLease.endpoint_url
+            $Port = [int]$CoreLease.port
+            $ComputedCtx = [int]$CoreLease.num_ctx
+            $ExecutionMode = if ($CoreLease.execution_mode) { [string]$CoreLease.execution_mode } else { "gpu" }
+            $RuntimeTierReason = if ($CoreLease.runtime_tier_reason) { [string]$CoreLease.runtime_tier_reason } else { "" }
+            $env:OLLAMA_HOST = "127.0.0.1:$Port"
+            $env:OLLAMA_MODELS = $CoreLease.models_dir
+            $env:NO_PROXY = "127.0.0.1,localhost"
+            Write-Host " [LEASED $($CoreLease.lease_id) | mode=$ExecutionMode @ $UpstreamOllamaUrl, ctx=$ComputedCtx]" -ForegroundColor Green
+            if ($RuntimeTierReason) {
+                Write-Host "  Runtime tier: $RuntimeTierReason" -ForegroundColor DarkGray
+            }
+        }
+    }
+}
+
+if (-not $UseCore) {
     $env:OLLAMA_MODELS = $ModelsDir
     $env:OLLAMA_HOST = "127.0.0.1:$Port"
     $env:OLLAMA_NO_CLOUD = "1"
     $env:OLLAMA_CONTEXT_LENGTH = "$ComputedCtx"
-    $env:OLLAMA_FLASH_ATTENTION = "1"
     $env:OLLAMA_KV_CACHE_TYPE = "q8_0"
     $env:OLLAMA_KEEP_ALIVE = "-1"
-    $env:OLLAMA_NUM_PARALLEL = if ($VramGB -ge 16) { "2" } else { "1" }
     $env:OLLAMA_MAX_LOADED_MODELS = "1"
     $env:OLLAMA_GPU_OVERHEAD = "0"
     $freeVramCheck = if ($HwInfo -and $HwInfo.PSObject.Properties["FreeVramGB"]) { [double]$HwInfo.FreeVramGB } else { $VramGB }
-    if ($VramGB -ge 5.5 -and $freeVramCheck -ge 5.4 -and $SelectedModel.SizeGB -gt 0 -and $SelectedModel.SizeGB -le 6.0 -and $ComputedCtx -le 16384) {
+
+    if (-not ($HwInfo -and $HwInfo.NvidiaGpuFound) -or $VramGB -le 0 -or $RuntimePreference -eq "cpu_ram" -or $freeVramCheck -lt 1.4) {
+        $ExecutionMode = "cpu_ram"
+        $RuntimeTierReason = if (-not ($HwInfo -and $HwInfo.NvidiaGpuFound) -or $VramGB -le 0) { "No NVIDIA GPU detected; running on CPU + RAM" } else { "Free VRAM low (${freeVramCheck} GB); running on isolated CPU + RAM" }
+        $env:CUDA_VISIBLE_DEVICES = "-1"
+        $env:OLLAMA_LLM_LIBRARY = "cpu"
+        $env:OLLAMA_VULKAN = "0"
+        $env:OLLAMA_IGPU_ENABLE = "0"
+        $env:OLLAMA_FLASH_ATTENTION = "1"
+        $env:OLLAMA_NUM_PARALLEL = "1"
+        $env:LLAMA_ARG_FIT_TARGET = "0"
+    } elseif ($VramGB -ge 5.5 -and $freeVramCheck -ge 5.4 -and $SelectedModel.SizeGB -gt 0 -and $SelectedModel.SizeGB -le 6.0 -and $ComputedCtx -le 16384 -and $RuntimePreference -ne "gpu_cpu_offload") {
+        $ExecutionMode = "gpu"
+        $RuntimeTierReason = "Full GPU execution (${freeVramCheck} GB free VRAM)"
+        $env:OLLAMA_FLASH_ATTENTION = "1"
+        $env:OLLAMA_NUM_PARALLEL = if ($VramGB -ge 16) { "2" } else { "1" }
         $env:LLAMA_ARG_FIT = "off"
     } else {
+        $ExecutionMode = "gpu_cpu_offload"
+        $RuntimeTierReason = "Hybrid GPU + CPU offload (${freeVramCheck} GB free VRAM)"
+        $env:OLLAMA_FLASH_ATTENTION = "1"
+        $env:OLLAMA_NUM_PARALLEL = "1"
         $env:LLAMA_ARG_FIT_TARGET = "0"
     }
 
-    Write-Host "`nStarting Ollama server on 127.0.0.1:$Port (num_ctx=$ComputedCtx, KV=q8_0, FA=1)..." -NoNewline
+    Write-Host "`nStarting Ollama server on 127.0.0.1:$Port (mode=$ExecutionMode, num_ctx=$ComputedCtx, KV=q8_0)..." -NoNewline
 
     $PortConns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
     if ($PortConns -and $ReuseWarmServices) {
@@ -874,9 +1007,7 @@ if ($UseCore) {
             Write-Host " [ONLINE, PID: $($ServerProcess.Id)]" -ForegroundColor Green
         } catch {
             Write-Host " [FAILED]" -ForegroundColor Red
-            Write-Host "`nFailed to start Ollama server: $_" -ForegroundColor Red
-            if (-not $Prompt) { Read-Host "`nPress Enter to exit..." }
-            exit 1
+            throw "Failed to start Ollama server: $_"
         }
     }
 
@@ -905,9 +1036,7 @@ if ($UseCore) {
             Write-Host "`nRecent server error logs:" -ForegroundColor Yellow
             Get-Content -Path $ServerErrLog -Tail 15 | ForEach-Object { Write-Host "  $_" -ForegroundColor Gray }
         }
-        if ($ServerStartedByUs) { & $StopScript -Port $Port -ProxyPort $ProxyPort -Quiet }
-        if (-not $Prompt) { Read-Host "`nPress Enter to exit..." }
-        exit 1
+        throw "Ollama server timed out on 127.0.0.1:$Port"
     }
     Write-Host " [READY]" -ForegroundColor Green
 
@@ -930,14 +1059,13 @@ if ($UseCore) {
 }
 
 # 9. Launch Session (Chat vs Agent)
-$OrigHome = $env:HOME
-$OrigUserProfile = $env:USERPROFILE
-
-try {
     if ($LaunchTarget -eq "Chat") {
+        if (-not (Test-Path $RuntimeExe)) {
+            throw "Ollama CLI binary not found for Chat mode at: $RuntimeExe"
+        }
         $thinkModeStr = if ($SelectedModel.ThinkMode) { "Think=ON" } elseif (Test-SupportsDualThinkMode -Tag $RunBaseTag) { "Think=OFF (Fast)" } else { "Default" }
         Write-Host "`n================================================================" -ForegroundColor Cyan
-        Write-Host " PLAIN CHAT CLI (NO HARNESS): $($SelectedModel.DisplayName) ($ComputedCtx ctx | $thinkModeStr)" -ForegroundColor Green
+        Write-Host " PLAIN CHAT CLI (NO HARNESS): $($SelectedModel.DisplayName) ($ComputedCtx ctx | $ExecutionMode | $thinkModeStr)" -ForegroundColor Green
         Write-Host "   /bye or Ctrl+C : Exit & stop portable server" -ForegroundColor DarkGray
         Write-Host "   /show info      : Inspect model details   | /? : Chat help" -ForegroundColor DarkGray
         Write-Host "================================================================`n" -ForegroundColor Cyan
@@ -951,8 +1079,10 @@ try {
 
         if ($Prompt) {
             $Prompt | & $RuntimeExe @chatArgs
+            $OpenCodeExitCode = $LASTEXITCODE
         } else {
             & $RuntimeExe @chatArgs
+            $OpenCodeExitCode = $LASTEXITCODE
         }
     } else {
         # Start or reuse Tool Call Proxy on ProxyPort -> UpstreamOllamaUrl
@@ -966,13 +1096,13 @@ try {
             }
         }
         $EffectiveProxyLog = if (-not [string]::IsNullOrWhiteSpace($MemoryDirOverride)) { Join-Path $MemoryDir "proxy.log" } else { $ProxyLog }
-        Write-Host "Starting OpenCode Tool Proxy on 127.0.0.1:$ProxyPort -> $UpstreamOllamaUrl..." -NoNewline
+        Write-Host "Starting OpenCode Tool Proxy on 127.0.0.1:$ProxyPort -> $UpstreamOllamaUrl (ctx=$ComputedCtx)..." -NoNewline
         $ProxyConns = Get-NetTCPConnection -LocalPort $ProxyPort -State Listen -ErrorAction SilentlyContinue
         if ($ProxyConns -and $ReuseWarmServices) {
             Write-Host " [REUSING WARM]" -ForegroundColor Green
         } else {
             $ProxyProcess = Start-Process -FilePath $ToolProxyExe `
-                -ArgumentList "--port", "$ProxyPort", "--upstream", "$UpstreamOllamaUrl", "--log", "`"$EffectiveProxyLog`"" `
+                -ArgumentList "--port", "$ProxyPort", "--upstream", "$UpstreamOllamaUrl", "--ctx", "$ComputedCtx", "--log", "`"$EffectiveProxyLog`"" `
                 -WorkingDirectory $ProjectRoot `
                 -WindowStyle Hidden `
                 -PassThru
@@ -997,25 +1127,26 @@ try {
             Write-Host " [READY, PID: $($ProxyProcess.Id)]" -ForegroundColor Green
         }
 
-        # Dynamically update opencode.json with all discovered models and adaptive context limits
-        $MaxOutputTokens = if ($TotalRamGB -ge 30 -or $VramGB -ge 12) { 8192 } else { 4096 }
+        # Dynamically update opencode.json with all discovered models and adaptive context/output limits
         $ModelsMap = [ordered]@{}
         foreach ($m in $AvailableModels) {
             $mCtx = (Get-AdaptiveContextLength -TotalRamGB $TotalRamGB -FreeRamGB $FreeRamGB -VramGB $VramGB -ModelSizeGB $m.SizeGB -ModelTagName $m.Tag -TargetMode "Agent").Ctx
+            $mOut = if ($mCtx -ge 32768) { 8192 } elseif ($mCtx -ge 16384) { 4096 } else { 2048 }
             $ModelsMap[$m.Tag] = [ordered]@{
                 name = "$($m.DisplayName) (Local)"
                 limit = [ordered]@{
                     context = [int]$mCtx
-                    output = [int]$MaxOutputTokens
+                    output = [int]$mOut
                 }
             }
         }
         if (-not $ModelsMap.Contains($SelectedModel.Tag)) {
+            $selOut = if ($ComputedCtx -ge 32768) { 8192 } elseif ($ComputedCtx -ge 16384) { 4096 } else { 2048 }
             $ModelsMap[$SelectedModel.Tag] = [ordered]@{
                 name = "$($SelectedModel.DisplayName) (Local)"
                 limit = [ordered]@{
                     context = [int]$ComputedCtx
-                    output = [int]$MaxOutputTokens
+                    output = [int]$selOut
                 }
             }
         }
@@ -1126,7 +1257,7 @@ try {
         Write-Host "`n========================================================================" -ForegroundColor Cyan
         Write-Host " PORTABLE AGENTIC CODING WORKSTATION - QUICK REFERENCE" -ForegroundColor Green
         Write-Host "========================================================================" -ForegroundColor Cyan
-        Write-Host " Active Model : ollama/$($SelectedModel.Tag) ($ComputedCtx ctx)" -ForegroundColor White
+        Write-Host " Active Model : ollama/$($SelectedModel.Tag) ($ComputedCtx ctx | mode=$ExecutionMode)" -ForegroundColor White
         Write-Host " Target Folder: $ResolvedTargetDir" -ForegroundColor White
         Write-Host " Memory Store : $MemoryDir" -ForegroundColor Gray
         Write-Host "                (PLAN.md | TASKS.md | NOTES.md persist across PCs)" -ForegroundColor DarkGray
@@ -1170,11 +1301,22 @@ try {
                 -PassThru
             Write-Host "OpenCode launched in a separate terminal window (PID: $($OcProc.Id))." -ForegroundColor Green
             Write-Host "Keep this Launcher window open as your Quick Reference; Ollama & Tool Proxy will stop automatically when you close OpenCode." -ForegroundColor DarkGray
-            $OcProc.WaitForExit()
+            $lastHb = [DateTime]::UtcNow
+            while (-not $OcProc.HasExited) {
+                Start-Sleep -Seconds 2
+                if ($UseCore -and $CoreLease -and $CoreLease.lease_id -and ([DateTime]::UtcNow - $lastHb).TotalSeconds -ge 60) {
+                    $lastHb = [DateTime]::UtcNow
+                    try {
+                        $hbBody = @{ lease_id = $CoreLease.lease_id; status = "active" } | ConvertTo-Json -Compress
+                        $null = Invoke-RestMethod -Uri "$CoreUrl/v1/runtime/heartbeat" -Method Post -ContentType "application/json" -Body $hbBody -TimeoutSec 3 -ErrorAction SilentlyContinue
+                    } catch {}
+                }
+            }
             $OpenCodeExitCode = $OcProc.ExitCode
         }
     }
 } catch {
+    $LastSessionError = "$_"
     Write-Host "`nError during session execution: $_" -ForegroundColor Red
     if ($OpenCodeExitCode -eq 0) { $OpenCodeExitCode = 1 }
 } finally {
@@ -1220,6 +1362,8 @@ try {
             $metaObj = [ordered]@{
                 task_id = $TaskId
                 runtime_mode = $(if ($UseCore) { "core-leased" } else { "standalone" })
+                execution_mode = $ExecutionMode
+                runtime_tier_reason = $RuntimeTierReason
                 core_url = $(if ($UseCore) { $CoreUrl } else { "" })
                 core_lease_id = $(if ($CoreLease) { $CoreLease.lease_id } else { "" })
                 leased_endpoint = $UpstreamOllamaUrl
@@ -1232,6 +1376,7 @@ try {
                 workspace = $ResolvedTargetDir
                 memory_dir = $MemoryDir
                 exit_code = $OpenCodeExitCode
+                error = $LastSessionError
                 evicted_leases = $(if ($CoreLease -and $CoreLease.evicted_leases) { @($CoreLease.evicted_leases) } else { @() })
                 hardware = $HwInfo
                 started_utc = $LaunchStartUtc
@@ -1242,4 +1387,4 @@ try {
         } catch {}
     }
 }
-if ($Prompt) { exit $OpenCodeExitCode }
+if ($Prompt -or $OpenCodeExitCode -ne 0) { exit $OpenCodeExitCode }

@@ -5,6 +5,11 @@ param(
     [string]$TaskId = "",
     [string]$Workspace = "",
     [string]$CoreUrl = "http://127.0.0.1:11440",
+    [ValidateSet("Auto", "Core", "Standalone")]
+    [string]$RuntimeProvider = "Auto",
+    [ValidateSet("auto", "gpu", "gpu_cpu_offload", "cpu_ram", "wait")]
+    [string]$RuntimePreference = "auto",
+    [int]$WaitTimeoutSec = 30,
     [switch]$KeepWarm
 )
 
@@ -39,7 +44,9 @@ $argsList = @{
     LaunchTarget = "Agent"
     ModelTag = $Model
     TargetDir = $WorkDir
-    RuntimeProvider = "Core"
+    RuntimeProvider = $RuntimeProvider
+    RuntimePreference = $RuntimePreference
+    WaitTimeoutSec = $WaitTimeoutSec
     CoreUrl = $CoreUrl
     MemoryDirOverride = $MetaDir
     TempDirOverride = $TmpDir

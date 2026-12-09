@@ -1,6 +1,6 @@
 ================================================================================
          PORTABLE OLLAMA AI KIT & AGENTIC CODING WORKSTATION (WIN x64)
-     Self-Contained Offline Coding Agent & Local LLM Kit for GitHub & USB
+     Self-Contained Offline Coding Agent & Local LLM Kit for Windows x64
 ================================================================================
 
 FRESH GITHUB CLONE SETUP:
@@ -18,8 +18,7 @@ A. FULL AGENTIC CODING WORKSTATION (OPENCODE HARNESS)
    Reads codebases, auto-builds REPO_MAP.md, plans steps, edits files, runs
    terminal commands/tests, fixes bugs, and remembers plans/tasks per repo.
 
-   - From Local SSD:  Double-click "RUN_AGENT_LOCAL.bat"
-   - From USB drive:  Double-click "RUN_AGENT_USB.bat"
+   - Launch:  Double-click "RUN_AGENT_LOCAL.bat"
 
    What happens at launch:
    1. Detects host RAM, free RAM, & GPU VRAM; scales context (8K-64K),
@@ -50,8 +49,7 @@ B. ON-DEMAND MCP SERVER PORTAL (STDIO JSON-RPC 2.0)
 
 C. PLAIN CHAT CLI (NO HARNESS)
    Fast interactive prompt/Q&A directly with Ollama (best for math/reasoning):
-   - From Local SSD:  Double-click "RUN_LOCAL.bat"
-   - From USB drive:  Double-click "RUN_FROM_USB.bat"
+   - Launch:  Double-click "RUN_CHAT.bat"
 
 D. DROP IN ANY CUSTOM MODEL (.GGUF)
    1. Place any .gguf file inside 'models\imports\'.

@@ -13,6 +13,7 @@ namespace PortableOllama
     {
         private static string _upstreamBase = "http://127.0.0.1:11435";
         private static int _listenPort = 11436;
+        private static int _numCtx = 16384;
         private static string _logPath = null;
         private static readonly object _logLock = new object();
 
@@ -22,8 +23,10 @@ namespace PortableOllama
             {
                 if (args[i] == "--port" && i + 1 < args.Length) int.TryParse(args[++i], out _listenPort);
                 else if (args[i] == "--upstream" && i + 1 < args.Length) _upstreamBase = args[++i].TrimEnd('/');
+                else if (args[i] == "--ctx" && i + 1 < args.Length) int.TryParse(args[++i], out _numCtx);
                 else if (args[i] == "--log" && i + 1 < args.Length) _logPath = args[++i];
             }
+            if (_numCtx < 4096) _numCtx = 16384;
 
             ServicePointManager.DefaultConnectionLimit = 64;
             ServicePointManager.Expect100Continue = false;
@@ -97,19 +100,28 @@ namespace PortableOllama
                     ForwardPassthrough(req, resp, pathAndQuery, reqBytes);
                 }
             }
+            catch (HttpListenerException)
+            {
+                // Client disconnected early; safe to ignore
+            }
             catch (Exception ex)
             {
                 Log("HandleRequest error: " + ex);
-                try
-                {
-                    resp.StatusCode = 502;
-                    byte[] err = Encoding.UTF8.GetBytes("{\"error\":{\"message\":\"Proxy error: " + EscapeJson(ex.Message) + "\"}}");
-                    resp.ContentType = "application/json";
-                    resp.OutputStream.Write(err, 0, err.Length);
-                    resp.Close();
-                }
-                catch { }
+                SafeWriteJsonError(resp, 502, "Proxy error: " + ex.Message);
             }
+        }
+
+        private static void SafeWriteJsonError(HttpListenerResponse resp, int statusCode, string message)
+        {
+            try
+            {
+                resp.StatusCode = statusCode;
+                byte[] err = Encoding.UTF8.GetBytes("{\"error\":{\"message\":\"" + EscapeJson(message) + "\"}}");
+                resp.ContentType = "application/json";
+                resp.OutputStream.Write(err, 0, err.Length);
+                resp.Close();
+            }
+            catch { }
         }
 
         private static byte[] ReadAllBytes(Stream stream)
@@ -165,9 +177,15 @@ namespace PortableOllama
             catch (WebException wex)
             {
                 if (wex.Response is HttpWebResponse)
+                {
                     upResp = (HttpWebResponse)wex.Response;
+                }
                 else
-                    throw;
+                {
+                    Log("Upstream passthrough error (" + pathAndQuery + "): " + wex.Message);
+                    SafeWriteJsonError(resp, 502, "Upstream connection error: " + wex.Message);
+                    return;
+                }
             }
 
             using (upResp)
@@ -307,14 +325,35 @@ namespace PortableOllama
             string lowerBaseModel = baseModelName.ToLowerInvariant();
             bool isDeepSeekR1 = lowerBaseModel.Contains("deepseek-r1");
             bool isDualThinkQwen = IsDualThinkModel(lowerBaseModel);
+            bool isCompaction = IsCompactionPrompt(reqJson);
+            bool isUtilityPrompt = isCompaction || IsBackgroundUtilityPrompt(reqJson);
+
+            if (isCompaction)
+            {
+                // Ensure compaction has enough output headroom and won't waste tokens on CoT or hit a tiny max_tokens
+                int targetMax = Math.Min(4096, Math.Max(1536, _numCtx / 4));
+                if (reqJson.ContainsKey("max_tokens") && reqJson["max_tokens"] != null)
+                {
+                    int curMax;
+                    if (int.TryParse(Convert.ToString(reqJson["max_tokens"]), out curMax) && curMax > 0 && curMax < 1536)
+                        reqJson["max_tokens"] = targetMax;
+                }
+                if (reqJson.ContainsKey("max_completion_tokens") && reqJson["max_completion_tokens"] != null)
+                {
+                    int curMaxC;
+                    if (int.TryParse(Convert.ToString(reqJson["max_completion_tokens"]), out curMaxC) && curMaxC > 0 && curMaxC < 1536)
+                        reqJson["max_completion_tokens"] = targetMax;
+                }
+                Log("Detected compaction prompt; suppressing <think> and enforcing context budget.");
+            }
 
             if (!isDeepSeekR1)
             {
                 bool suppressThinking = false;
                 if (isThinkVariant)
                 {
-                    // Even on explicit -think models, suppress hidden CoT loops on internal title/summary prompts (even if OpenCode passes tools).
-                    suppressThinking = IsBackgroundUtilityPrompt(reqJson);
+                    // Even on explicit -think models, suppress hidden CoT loops on internal title/compaction prompts.
+                    suppressThinking = isUtilityPrompt;
                 }
                 else if (isDualThinkQwen)
                 {
@@ -355,21 +394,29 @@ namespace PortableOllama
                 }
                 else
                 {
-                    if (!hasTemp || curTemp >= 0.89)
-                        reqJson["temperature"] = 0.25;
-
-                    double curTopP = 1.0;
-                    bool hasTopP = reqJson.ContainsKey("top_p") && reqJson["top_p"] != null &&
-                                   double.TryParse(Convert.ToString(reqJson["top_p"]), out curTopP);
-                    if (!hasTopP || curTopP >= 0.98)
+                    if (isUtilityPrompt)
+                    {
+                        reqJson["temperature"] = 0.2;
                         reqJson["top_p"] = 0.85;
+                    }
+                    else
+                    {
+                        if (!hasTemp || curTemp >= 0.89)
+                            reqJson["temperature"] = 0.25;
+
+                        double curTopP = 1.0;
+                        bool hasTopP = reqJson.ContainsKey("top_p") && reqJson["top_p"] != null &&
+                                       double.TryParse(Convert.ToString(reqJson["top_p"]), out curTopP);
+                        if (!hasTopP || curTopP >= 0.98)
+                            reqJson["top_p"] = 0.85;
+                    }
 
                     if (!reqJson.ContainsKey("frequency_penalty") || reqJson["frequency_penalty"] == null)
                         reqJson["frequency_penalty"] = 0.05;
                 }
             }
 
-            // Normalize assistant tool_calls history, strip stale reasoning fields & prune oversized tool outputs
+            // Normalize assistant tool_calls history, strip stale reasoning fields & enforce context budget
             if (reqJson.ContainsKey("messages") && reqJson["messages"] is object[])
             {
                 var msgs = (object[])reqJson["messages"];
@@ -403,17 +450,90 @@ namespace PortableOllama
                     if (tDict != null && tDict.ContainsKey("content") && tDict["content"] is string)
                     {
                         string tc = (string)tDict["content"];
-                        if (tc.Length > 1200)
+                        if (tc.Length > 1000)
                         {
-                            int omitted = tc.Length - 1000;
-                            tDict["content"] = tc.Substring(0, 750) +
+                            int omitted = tc.Length - 800;
+                            tDict["content"] = tc.Substring(0, 600) +
                                 "\n... [truncated " + omitted + " chars of older tool output] ...\n" +
-                                tc.Substring(tc.Length - 250);
+                                tc.Substring(tc.Length - 200);
                             prunedCount++;
                         }
                     }
                 }
-                if (prunedCount > 0)
+
+                // Context-budget guard: ensure total request fits comfortably inside _numCtx so compaction/Ollama never hits 0-token truncation
+                int toolsOverheadChars = reqJson.ContainsKey("tools") ? ser.Serialize(reqJson["tools"]).Length : 0;
+                int maxPromptChars = (int)Math.Max(10000, _numCtx * 3.0 * (isCompaction ? 0.72 : 0.78)) - toolsOverheadChars;
+                if (maxPromptChars < 6000) maxPromptChars = 6000;
+
+                int totalMsgChars = EstimateMessagesChars(msgs);
+                if (totalMsgChars > maxPromptChars)
+                {
+                    int beforeChars = totalMsgChars;
+                    // Pass 2: aggressively cap older tool outputs (keeping only the latest 1-2 reads intact unless still over budget)
+                    for (int ti = 0; ti < toolMsgIndices.Count - 1 && totalMsgChars > maxPromptChars; ti++)
+                    {
+                        var tDict = msgs[toolMsgIndices[ti]] as Dictionary<string, object>;
+                        if (tDict != null && tDict.ContainsKey("content") && tDict["content"] is string)
+                        {
+                            string tc = (string)tDict["content"];
+                            int cap = (ti >= toolMsgIndices.Count - 2) ? 1400 : 500;
+                            if (tc.Length > cap)
+                            {
+                                int head = (int)(cap * 0.7);
+                                int tailLen = cap - head;
+                                int omitted = tc.Length - cap;
+                                tDict["content"] = tc.Substring(0, head) +
+                                    "\n... [truncated " + omitted + " chars for context budget] ...\n" +
+                                    tc.Substring(tc.Length - tailLen);
+                                prunedCount++;
+                                totalMsgChars = EstimateMessagesChars(msgs);
+                            }
+                        }
+                    }
+
+                    // Pass 3: if still over budget (e.g., giant single read or long compaction message), trim middle messages
+                    for (int mi = 1; mi < msgs.Length - 2 && totalMsgChars > maxPromptChars; mi++)
+                    {
+                        var mDict = msgs[mi] as Dictionary<string, object>;
+                        if (mDict != null && mDict.ContainsKey("content") && mDict["content"] is string)
+                        {
+                            string mc = (string)mDict["content"];
+                            if (mc.Length > 600)
+                            {
+                                int omitted = mc.Length - 500;
+                                mDict["content"] = mc.Substring(0, 350) +
+                                    "\n... [trimmed " + omitted + " chars to fit " + _numCtx + " ctx] ...\n" +
+                                    mc.Substring(mc.Length - 150);
+                                prunedCount++;
+                                totalMsgChars = EstimateMessagesChars(msgs);
+                            }
+                        }
+                    }
+
+                    // Pass 4: cap the final tool/user message only if single message itself exceeds maxPromptChars
+                    if (totalMsgChars > maxPromptChars && msgs.Length > 1)
+                    {
+                        var lastDict = msgs[msgs.Length - 1] as Dictionary<string, object>;
+                        if (lastDict != null && lastDict.ContainsKey("content") && lastDict["content"] is string)
+                        {
+                            string lc = (string)lastDict["content"];
+                            int allowedLast = Math.Max(2000, maxPromptChars - (totalMsgChars - lc.Length));
+                            if (lc.Length > allowedLast)
+                            {
+                                int head = (int)(allowedLast * 0.7);
+                                int tailLen = Math.Max(300, allowedLast - head);
+                                int omitted = lc.Length - (head + tailLen);
+                                lastDict["content"] = lc.Substring(0, head) +
+                                    "\n... [truncated " + omitted + " chars to prevent " + _numCtx + " ctx overflow] ...\n" +
+                                    lc.Substring(lc.Length - tailLen);
+                                prunedCount++;
+                            }
+                        }
+                    }
+                    Log("Context budget pruned (" + beforeChars + " -> " + EstimateMessagesChars(msgs) + " chars, ctx=" + _numCtx + ").");
+                }
+                else if (prunedCount > 0)
                 {
                     Log("Pruned " + prunedCount + " older tool output(s) to preserve context budget.");
                 }
@@ -729,15 +849,20 @@ namespace PortableOllama
 
             lock (outLock)
             {
-                if (!string.IsNullOrEmpty(streamErrMsg) && !firstRealChunkSent)
+                if (!string.IsNullOrEmpty(streamErrMsg))
                 {
                     Log("Emitting SSE error chunk: " + streamErrMsg);
-                    WriteSseChunk(resp.OutputStream, ser, chatId, created, modelName,
-                        new Dictionary<string, object> { { "role", "assistant" }, { "content", "[Proxy Error] " + streamErrMsg } }, "stop", null);
-                    byte[] errDone = Encoding.UTF8.GetBytes("data: [DONE]\n\n");
-                    resp.OutputStream.Write(errDone, 0, errDone.Length);
-                    resp.OutputStream.Flush();
-                    resp.Close();
+                    try
+                    {
+                        var errDelta = new Dictionary<string, object> { { "content", (firstRealChunkSent ? "\n\n" : "") + "[Proxy Error] " + streamErrMsg } };
+                        if (!sentRole) { errDelta["role"] = "assistant"; sentRole = true; }
+                        WriteSseChunk(resp.OutputStream, ser, chatId, created, modelName, errDelta, "stop", null);
+                        byte[] errDone = Encoding.UTF8.GetBytes("data: [DONE]\n\n");
+                        resp.OutputStream.Write(errDone, 0, errDone.Length);
+                        resp.OutputStream.Flush();
+                        resp.Close();
+                    }
+                    catch { }
                     return;
                 }
 
@@ -846,6 +971,53 @@ namespace PortableOllama
                    lowerBaseModel.Contains("omnicoder") ||
                    lowerBaseModel.Contains("izumx") ||
                    lowerBaseModel.Contains("ornith");
+        }
+
+        private static int EstimateMessagesChars(object[] msgs)
+        {
+            if (msgs == null) return 0;
+            int total = 0;
+            for (int i = 0; i < msgs.Length; i++)
+            {
+                var m = msgs[i] as Dictionary<string, object>;
+                if (m == null) continue;
+                if (m.ContainsKey("content") && m["content"] is string)
+                    total += ((string)m["content"]).Length;
+                if (m.ContainsKey("tool_calls") && m["tool_calls"] != null)
+                    total += 250;
+            }
+            return total;
+        }
+
+        private static bool IsCompactionPrompt(Dictionary<string, object> reqJson)
+        {
+            if (reqJson == null || !reqJson.ContainsKey("messages")) return false;
+            var msgs = reqJson["messages"] as object[];
+            if (msgs == null || msgs.Length == 0) return false;
+            var checkSb = new StringBuilder();
+            for (int i = 0; i < msgs.Length; i++)
+            {
+                if (i >= 2 && i < msgs.Length - 2) continue;
+                var m = msgs[i] as Dictionary<string, object>;
+                if (m != null && m.ContainsKey("content") && m["content"] is string)
+                {
+                    string c = (string)m["content"];
+                    if (c.Length > 2000) c = c.Substring(0, 2000);
+                    checkSb.Append(c).Append('\n');
+                }
+            }
+            string lower = checkSb.ToString().ToLowerInvariant();
+            return lower.Contains("provide a detailed prompt for continuing") ||
+                   lower.Contains("detailed prompt for continuing") ||
+                   lower.Contains("summarize the conversation") ||
+                   lower.Contains("summarize our conversation") ||
+                   lower.Contains("summary of our conversation") ||
+                   lower.Contains("conversation so far") ||
+                   lower.Contains("compaction") ||
+                   lower.Contains("context summary") ||
+                   lower.Contains("handoff summary") ||
+                   lower.Contains("write a concise summary") ||
+                   lower.Contains("summarize what was done");
         }
 
         private static bool IsBackgroundUtilityPrompt(Dictionary<string, object> reqJson)

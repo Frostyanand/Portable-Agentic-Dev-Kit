@@ -850,6 +850,8 @@ namespace PortableMcp
                             { "workspace", Prop("string", "Optional workspace directory. Omit or pass 'auto' in Jarvis mode to automatically provision workspaces/agentic-dev-kit/<task_id>/work/.") },
                             { "model", Prop("string", "Model tag from list_models (default 'qwen3.5:9b'). Pass a base tag for fast mode or append '-think' (when supports_think=true) for deep reasoning; pass an uncensored tag when list_models marks uncensored=true.") },
                             { "use_core", EnumProp("Runtime provider mode: 'auto' (default, uses Core if available), 'core', or 'standalone'.", "auto", "core", "standalone") },
+                            { "runtime_preference", EnumProp("Intelligent runtime allocation preference: 'auto' (default: gpu -> gpu_cpu_offload -> cpu_ram), 'gpu', 'gpu_cpu_offload', 'cpu_ram', or 'wait'.", "auto", "gpu", "gpu_cpu_offload", "cpu_ram", "wait") },
+                            { "wait_timeout_sec", Prop("integer", "Seconds to wait for GPU if runtime_preference='wait' before falling back to cpu_ram (default 30).") },
                             { "context_files", ArrayProp("Optional external or workspace file paths for read-only context reference.") },
                             { "timeout_sec", Prop("integer", "Hard timeout in seconds (default 300, max 1800).") },
                             { "keep_warm", Prop("boolean", "Keep leased model/proxy warm after completion (default false in Core mode to return VRAM to Master, true in standalone mode).") }
@@ -981,6 +983,7 @@ namespace PortableMcp
             bool coreOnline = coreHealth != null && JsonUtil.GetBool(coreHealth, "ok", false);
             var coreHardware = coreOnline ? (JsonUtil.TryParseAny(TryHttpGet(_coreUrl + "/v1/system/hardware", 2000)) as Dictionary<string, object>) : null;
             var coreModels = coreOnline ? (JsonUtil.TryParseAny(TryHttpGet(_coreUrl + "/v1/models", 2000)) as Dictionary<string, object>) : null;
+            var coreLeases = coreOnline ? (JsonUtil.TryParseAny(TryHttpGet(_coreUrl + "/v1/leases", 2000)) as Dictionary<string, object>) : null;
 
             var result = new Dictionary<string, object>
             {
@@ -993,6 +996,7 @@ namespace PortableMcp
                 { "core_online", coreOnline },
                 { "core_hardware", coreHardware },
                 { "core_models", coreModels },
+                { "core_leases", coreLeases },
                 { "ollama_port_11435", ollamaUp },
                 { "proxy_port_11436", proxyUp },
                 { "browser_exe", FindBrowserExe() },
@@ -1109,23 +1113,19 @@ namespace PortableMcp
             var coreModels = JsonUtil.TryParseAny(TryHttpGet(_coreUrl + "/v1/models", 2500)) as Dictionary<string, object>;
             if (coreModels != null)
             {
-                outMap["source"] = "core";
                 var rawModels = coreModels.ContainsKey("models") ? coreModels["models"] as object[] : null;
-                if (rawModels != null)
+                if (rawModels != null && rawModels.Length > 0)
                 {
+                    outMap["source"] = "core";
                     foreach (var item in rawModels)
                     {
                         var md = item as Dictionary<string, object>;
                         if (md != null) EnrichModelMetadata(md);
                     }
                     outMap["models"] = rawModels;
+                    outMap["domains"] = coreModels.ContainsKey("domains") ? coreModels["domains"] : new object[0];
+                    return ToolResult(outMap, false);
                 }
-                else
-                {
-                    outMap["models"] = new object[0];
-                }
-                outMap["domains"] = coreModels.ContainsKey("domains") ? coreModels["domains"] : new object[0];
-                return ToolResult(outMap, false);
             }
 
             if (!string.IsNullOrEmpty(_coreExe) && File.Exists(_coreExe))
@@ -1134,23 +1134,19 @@ namespace PortableMcp
                 var scanObj = JsonUtil.TryParseAny(JsonUtil.GetStr(scan, "stdout")) as Dictionary<string, object>;
                 if (scanObj != null)
                 {
-                    outMap["source"] = "core_scan_cli";
                     var rawModels = scanObj.ContainsKey("models") ? scanObj["models"] as object[] : null;
-                    if (rawModels != null)
+                    if (rawModels != null && rawModels.Length > 0)
                     {
+                        outMap["source"] = "core_scan_cli";
                         foreach (var item in rawModels)
                         {
                             var md = item as Dictionary<string, object>;
                             if (md != null) EnrichModelMetadata(md);
                         }
                         outMap["models"] = rawModels;
+                        outMap["domains"] = scanObj.ContainsKey("domains") ? scanObj["domains"] : new object[0];
+                        return ToolResult(outMap, false);
                     }
-                    else
-                    {
-                        outMap["models"] = new object[0];
-                    }
-                    outMap["domains"] = scanObj.ContainsKey("domains") ? scanObj["domains"] : new object[0];
-                    return ToolResult(outMap, false);
                 }
             }
 
@@ -1467,6 +1463,8 @@ namespace PortableMcp
             string model = JsonUtil.GetStr(args, "model", "qwen3.5:9b");
             int timeoutSec = Math.Max(30, Math.Min(1800, JsonUtil.GetInt(args, "timeout_sec", 300)));
             string useCoreMode = JsonUtil.GetStr(args, "use_core", "auto").ToLowerInvariant();
+            string runtimePref = JsonUtil.GetStr(args, "runtime_preference", "auto").ToLowerInvariant();
+            int waitTimeoutSec = Math.Max(0, Math.Min(120, JsonUtil.GetInt(args, "wait_timeout_sec", 30)));
             bool willUseCore = useCoreMode == "core" || (useCoreMode == "auto" && _jarvisMode);
             bool keepWarm = JsonUtil.GetBool(args, "keep_warm", !willUseCore);
             var ctxFiles = JsonUtil.GetStrList(args, "context_files");
@@ -1503,6 +1501,8 @@ namespace PortableMcp
                 " -ModelTag " + PsQuote(model) +
                 " -TargetDir " + PsQuote(ws) +
                 " -RuntimeProvider " + PsQuote(providerArg) +
+                " -RuntimePreference " + PsQuote(runtimePref) +
+                " -WaitTimeoutSec " + waitTimeoutSec +
                 " -CoreUrl " + PsQuote(_coreUrl) +
                 " -MemoryDirOverride " + PsQuote(memDir) +
                 (string.IsNullOrEmpty(tmpDir) ? "" : " -TempDirOverride " + PsQuote(tmpDir)) +
@@ -1573,6 +1573,9 @@ namespace PortableMcp
                 { "task_id", taskId },
                 { "model", model },
                 { "runtime_mode", launchMeta != null ? JsonUtil.GetStr(launchMeta, "runtime_mode", willUseCore ? "core-leased" : "standalone") : (willUseCore ? "core-leased" : "standalone") },
+                { "execution_mode", launchMeta != null ? JsonUtil.GetStr(launchMeta, "execution_mode", "") : "" },
+                { "runtime_tier_reason", launchMeta != null ? JsonUtil.GetStr(launchMeta, "runtime_tier_reason", "") : "" },
+                { "error", launchMeta != null ? JsonUtil.GetStr(launchMeta, "error", "") : "" },
                 { "core_lease", launchMeta },
                 { "workspace", ws },
                 { "memory_dir", memDir },

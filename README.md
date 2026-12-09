@@ -3,7 +3,7 @@
 > **Developer & Agent Onboarding:** See [SETUP_GUIDE.md](SETUP_GUIDE.md) for standalone vs. `Jarvis-Automation` directory layouts, Core broker integration, MCP workspace automation, Top-10 models, and `models\imports\` rescan setup.
 
 A **100% offline-capable, zero-install portable AI coding agent and local LLM workstation** for Windows x64.  
-Clone a lightweight repository (~80 KB of scripts & configs), run **`SETUP.bat`** once to bootstrap the runtimes and choose a model, carry everything on a USB drive or SSD, and run full agentic coding workflows (**OpenCode CLI + local Ollama + C# Tool-Call Proxy + Persistent Project Memory**) across laptops and high-spec GPU workstations without modifying the host OS.
+Clone a lightweight repository (~80 KB of scripts & configs), run **`SETUP.bat`** once to bootstrap the runtimes and choose a model, and run full agentic coding workflows (**OpenCode CLI + local Ollama + C# Tool-Call Proxy + Persistent Project Memory**) across laptops and high-spec GPU workstations without modifying the host OS.
 
 ---
 
@@ -44,12 +44,18 @@ Running `SETUP.bat` creates the complete portable runtime tree inside the cloned
 
 ## Step-by-Step Setup Instructions
 
-### 1. Clone the Repository
+### 1. Clone the Repository & Shared Jarvis Core
 ```powershell
+# Clone Portable Agentic Dev Kit
 git clone https://github.com/Frostyanand/Portable-Agentic-Dev-Kit.git
+
+# Clone Jarvis Core beside it as `core\` (shared hardware & runtime broker across modules)
+git clone https://github.com/Frostyanand/Jarvis-Core.git core
+
 cd Portable-Agentic-Dev-Kit
 ```
-> **Performance Tip:** For heavy inference, place the folder on an internal **NVMe/SSD** rather than running weights directly over slow USB flash storage. Use a USB drive to transport the finished folder between PCs, then copy locally or run with `-Mode USB` if needed.
+> **Why `core\` lives in its own repo ([Frostyanand/Jarvis-Core](https://github.com/Frostyanand/Jarvis-Core)):** Instead of duplicating `core\` inside every module, clone `Jarvis-Core` once beside `Portable-Agentic-Dev-Kit\` (or at the outer workspace root `Jarvis-Automation\core\`). Every module automatically discovers the sibling/outer `core\` directory.
+> **Performance Tip:** For heavy inference, place the folder on an internal **NVMe/SSD** for optimal model load and inference speeds.
 
 ### 2. Run First-Time Bootstrap (`SETUP.bat`)
 Double-click **`SETUP.bat`** (or run from terminal):
@@ -91,9 +97,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\prepare-model.ps1 
 | :--- | :--- | :--- |
 | **`SETUP.bat`** | Setup | Builds directory tree, downloads runtimes, compiles C# proxy, checks hardware, optionally downloads starter model. |
 | **`RUN_AGENT_LOCAL.bat`** | Local SSD | Full **Agentic Coding Mode**: starts Ollama + Tool Proxy, generates `REPO_MAP.md`, opens **OpenCode CLI** in a separate window while keeping the Launcher window visible with commands & shortcuts. |
-| **`RUN_AGENT_USB.bat`** | USB / External | Same full **Agentic Coding Mode**, explicitly flagged for removable media sessions. |
-| **`RUN_LOCAL.bat`** | Local SSD | **Plain Chat Mode** (`ollama run` direct CLI, no OpenCode harness) — fastest startup for math, architecture Q&A, or `deepseek-r1` reasoning. |
-| **`RUN_FROM_USB.bat`** | USB / External | Same **Plain Chat Mode** configured for USB/portable usage. |
+| **`RUN_CHAT.bat`** | Local SSD | **Plain Chat Mode** (`ollama run` direct CLI, no OpenCode harness) — fastest startup for math, architecture Q&A, or `deepseek-r1` reasoning. |
 | **`CHECK.bat`** | Diagnostic | Runs the 7-point audit (`scripts/check.ps1`): writability, runtime & CUDA DLLs, blob/manifest SHA/size integrity, ports `11435`/`11436`/`11434`, OpenCode/browser helpers, and host hardware audit. |
 | **`STOP.bat`** | Cleanup | Safely terminates only the PIDs/processes belonging to this portable folder without touching any host Ollama service. |
 
@@ -210,9 +214,7 @@ Select **`[A]`** in the startup menu to browse or download any of these verified
 Portable-Agentic-Dev-Kit/
 ├── SETUP.bat                      # [Git] First-time installer & runtime bootstrapper
 ├── RUN_AGENT_LOCAL.bat            # [Git] Full Agentic Mode (Local SSD)
-├── RUN_AGENT_USB.bat              # [Git] Full Agentic Mode (USB / Portable)
-├── RUN_LOCAL.bat                  # [Git] Plain Ollama Chat Mode (Local SSD)
-├── RUN_FROM_USB.bat               # [Git] Plain Ollama Chat Mode (USB / Portable)
+├── RUN_CHAT.bat                   # [Git] Plain Ollama Chat Mode (Local SSD)
 ├── CHECK.bat                      # [Git] 7-point diagnostic & integrity checker
 ├── STOP.bat                       # [Git] Clean isolated process shutdown
 ├── MCP_SERVER.bat                 # [Git] Stdio JSON-RPC 2.0 MCP Server portal
