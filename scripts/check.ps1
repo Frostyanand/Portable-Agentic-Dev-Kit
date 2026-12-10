@@ -202,8 +202,8 @@ if (Test-Path $ImportsDir) {
 }
 
 # 4. Port Availability Check
-LogMsg "`n[4/7] Checking Port Availability (Ports $Port & 11436)..." "Yellow"
-foreach ($pCheck in @($Port, 11436)) {
+LogMsg "`n[4/7] Checking Port Availability (Ports $Port, 11436, 11437)..." "Yellow"
+foreach ($pCheck in @($Port, 11436, 11437)) {
     $PortConns = Get-NetTCPConnection -LocalPort $pCheck -State Listen -ErrorAction SilentlyContinue
     if ($PortConns) {
         $OccupyingPid = $PortConns[0].OwningProcess
@@ -258,11 +258,19 @@ if (Test-Path $AgentBrowserExe) {
 $SqliteExe = Join-Path $ProjectRoot "agent\bin\sqlite3.exe"
 $QaEnvExe = Join-Path $ProjectRoot "agent\bin\qa-env.exe"
 $McpExe = Join-Path $ProjectRoot "agent\bin\portable-mcp.exe"
+$CloudRouterExe = Join-Path $ProjectRoot "agent\bin\cloud-router.exe"
+$CloudUiHtml = Join-Path $ProjectRoot "scripts\ui\cloud-config.html"
 if ((Test-Path $SqliteExe) -and (Test-Path $QaEnvExe) -and (Test-Path $McpExe)) {
     $sqVer = (& $SqliteExe --version 2>&1) -join " "
     LogMsg "  [PASS] QA + MCP Runtime ready (safe-shell, qa-env, qa-api, qa-db, portable-mcp + SQLite $sqVer)" "Green"
 } else {
     LogMsg "  [WARN] QA/MCP binaries missing (sqlite3.exe / qa-env.exe / portable-mcp.exe). Run SETUP.bat to build." "DarkYellow"
+}
+
+if ((Test-Path $CloudRouterExe) -and (Test-Path $CloudUiHtml)) {
+    LogMsg "  [PASS] Cloud Waterfall Router & Config GUI ready (agent\bin\cloud-router.exe)" "Green"
+} else {
+    LogMsg "  [WARN] Cloud Waterfall Router missing (agent\bin\cloud-router.exe). Run SETUP.bat or RUN_AGENT_CLOUD.bat to build." "DarkYellow"
 }
 
 if (Test-Path $AgentsMd) {

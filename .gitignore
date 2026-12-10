@@ -27,6 +27,10 @@ agent/workspace_memory/
 agent/config/opencode/ACTIVE_WORKSPACE.md
 agent/config/opencode/opencode.json
 agent/config/opencode/service.json
+agent/config/cloud_tiers.json
+agent/config/opencode_cloud/ACTIVE_WORKSPACE.md
+agent/config/opencode_cloud/opencode.json
+agent/config/opencode_cloud/service.json
 workspace/
 
 # Logs, PID files, temporary eval/script artifacts

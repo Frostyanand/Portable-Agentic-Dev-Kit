@@ -97,6 +97,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\prepare-model.ps1 
 | :--- | :--- | :--- |
 | **`SETUP.bat`** | Setup | Builds directory tree, downloads runtimes, compiles C# proxy, checks hardware, optionally downloads starter model. |
 | **`RUN_AGENT_LOCAL.bat`** | Local SSD | Full **Agentic Coding Mode**: starts Ollama + Tool Proxy, generates `REPO_MAP.md`, opens **OpenCode CLI** in a separate window while keeping the Launcher window visible with commands & shortcuts. |
+| **`RUN_AGENT_CLOUD.bat`** | Cloud APIs | **Unrestricted Cloud Agentic Mode**: starts the Cloud Waterfall Router (`:11437`), enables subagents, skills, deep web search/fetch (`web_search`, `web_fetch`, `deep_web_research`), browser QA, and routes top-to-bottom across configured Cloud APIs. |
+| **`CLOUD_CONFIG.bat`** | Config GUI | Opens the **Single-Page Cloud API & Waterfall Router GUI** (`http://127.0.0.1:11437/`) to add/reorder/test providers, keys, models, and search keys. |
 | **`RUN_CHAT.bat`** | Local SSD | **Plain Chat Mode** (`ollama run` direct CLI, no OpenCode harness) — fastest startup for math, architecture Q&A, or `deepseek-r1` reasoning. |
 | **`CHECK.bat`** | Diagnostic | Runs the 7-point audit (`scripts/check.ps1`): writability, runtime & CUDA DLLs, blob/manifest SHA/size integrity, ports `11435`/`11436`/`11434`, OpenCode/browser helpers, and host hardware audit. |
 | **`STOP.bat`** | Cleanup | Safely terminates only the PIDs/processes belonging to this portable folder without touching any host Ollama service. |
@@ -118,8 +120,33 @@ Once OpenCode opens in its dedicated window:
 - **`/browse <task>`** — Runs fast ARIA `@eN` snapshot + `batch` form filling/verification using `agent-browser` cleanly via `shell`.
 - **`/qa <goal>`** — Runs the full local QA & self-heal loop: starts dev server via `qa-env`, tests REST endpoints via `qa-api` + `qa.db`, drives interactive UI checks via `agent-browser`, captures console/network/server logs, patches bugs, and re-verifies `0` errors.
 - **`/tdd-fullstack <spec>`** — Scaffolds a full-stack app + unit/API tests, seeds per-project dev credentials & fixtures in `qa.db`, then executes `/qa` end-to-end.
+- **`/deep-research <topic>`** — Multi-query live web search + concurrent page extraction via `deep_web_research`, `web_search`, and `web_fetch`.
 
-Built-in OpenCode commands also available: `/models` (switch local model mid-session, including toggling between `qwen3.5:9b` Fast and `qwen3.5:9b (Think)` with zero weight reload), `/sessions`, `/compact`, `/new`, `/help`.
+Built-in OpenCode commands also available: `/models` (switch local or cloud/waterfall tiers mid-session), `/sessions`, `/compact`, `/new`, `/help`.
+
+---
+
+## Cloud Agentic Mode & Waterfall Router (`RUN_AGENT_CLOUD.bat` / `CLOUD_CONFIG.bat`)
+
+When you want frontier-model performance or need a seamless fallback when primary IDE/subscription limits run out, **`RUN_AGENT_CLOUD.bat`** launches an **unrestricted OpenCode pathway** (`agent\config\opencode_cloud\opencode.json`) backed by a local C# **Cloud Waterfall Router** (`agent\bin\cloud-router.exe` on `127.0.0.1:11437`):
+
+1. **All Cloud API Dialects Supported:**
+   - **OpenAI-Compatible (`openai`):** OpenRouter, OpenAI, Groq, DeepSeek, Together AI, Fireworks AI, xAI Grok, Mistral, Cerebras, NVIDIA NIM, SiliconFlow, Perplexity, Ollama Cloud, Gemini OpenAI-compat, and custom endpoints.
+   - **Anthropic Messages API (`anthropic`):** Native `/v1/messages` with `x-api-key`, prompt caching (`cache_control: ephemeral`), `tool_use`/`tool_result` mapping, and native `thinking` support.
+   - **Google Gemini Native (`gemini`):** Native `v1beta` `streamGenerateContent` / `generateContent`, schema sanitization, `functionCall`/`functionResponse` mapping, and `thinkingConfig` thoughts.
+   - **Azure OpenAI (`azure-openai`):** Deployment URL routing + `api-key` header.
+2. **Multi-Key Accounts & Per-Key Model Waterfall:**
+   - Add multiple API keys per provider with custom account labels & descriptions (e.g. *OpenRouter Personal* vs. *OpenRouter Work*), and attach one or more models to each key.
+   - Arrange every `(Model + Key Account)` item in an ordered fallback list—for example: `deepseek-chat (Key 1)` → `deepseek-chat (Key 2)` → `qwen3-coder (Key 1)` → `gemini-2.5-pro (Google Key 1)`.
+   - On `429` rate limits, `401/402/403` quota/auth errors, `5xx` outages, or timeouts, the router puts the failed tier in temporary cooldown and **automatically fails over to the next tier** in the same request, or lets you pin a specific tier for the session.
+3. **Monochrome Single-Page Configuration GUI (`CLOUD_CONFIG.bat`):**
+   - Opens `http://127.0.0.1:11437/` in a clean 3-page monochrome interface:
+     - **Overview:** Live animated packet-flow routing topology, session routing mode (`Auto Waterfall` vs. `Pin Tier`), drag/button tier reordering, and event stream.
+     - **Keys & Models:** Manage API key accounts (with notes/descriptions), attach models per key, and test connections live.
+     - **Deep Search:** Manage multiple ordered search/fetch API keys (`Tavily`, `Exa`, `Brave`, `Serper`, `Firecrawl`) and router cooldown/timeout policies.
+4. **Unrestricted Capabilities & Deep Web Search (`portable-mcp.exe`):**
+   - Enables OpenCode `subagent` (`@explore`, `@general`), `skill`, `webfetch`, `websearch`, `browser`, and `external_directory` (while keeping catastrophic OS-destructive `bash` guards).
+   - Exposes `web_search`, `web_fetch`, and `deep_web_research` via `portable-mcp.exe`, cascading through configured search keys top-to-bottom with automatic zero-key DuckDuckGo/Bing and HTML-to-text page fetch fallback.
 
 ---
 
@@ -214,6 +241,8 @@ Select **`[A]`** in the startup menu to browse or download any of these verified
 Portable-Agentic-Dev-Kit/
 ├── SETUP.bat                      # [Git] First-time installer & runtime bootstrapper
 ├── RUN_AGENT_LOCAL.bat            # [Git] Full Agentic Mode (Local SSD)
+├── RUN_AGENT_CLOUD.bat            # [Git] Unrestricted Cloud Agentic Mode (Waterfall Router)
+├── CLOUD_CONFIG.bat               # [Git] Single-Page Cloud API & Fallback Tier GUI
 ├── RUN_CHAT.bat                   # [Git] Plain Ollama Chat Mode (Local SSD)
 ├── CHECK.bat                      # [Git] 7-point diagnostic & integrity checker
 ├── STOP.bat                       # [Git] Clean isolated process shutdown
@@ -222,7 +251,8 @@ Portable-Agentic-Dev-Kit/
 ├── README.md / README.txt         # [Git] Full documentation & quick reference
 ├── scripts/
 │   ├── setup.ps1                  # [Git] Creates tree, downloads tools, builds binaries
-│   ├── launcher.ps1               # [Git] Orchestration, repo map, hardware scaling, UI
+│   ├── launcher.ps1               # [Git] Local orchestration, repo map, hardware scaling, UI
+│   ├── cloud-launcher.ps1         # [Git] Unrestricted Cloud OpenCode + Waterfall Router launcher
 │   ├── model-catalog.ps1          # [Git] Top-10 catalog & resumable HF/Ollama downloader
 │   ├── hardware-check.ps1         # [Git] CPU / RAM / NVIDIA VRAM probe
 │   ├── check.ps1                  # [Git] 7-step integrity verification
@@ -231,10 +261,13 @@ Portable-Agentic-Dev-Kit/
 │   ├── test-inference.ps1         # [Git] Headless Ollama latency & token smoke test
 │   ├── download-models.ps1        # [Git] Alternate headless pull helper
 │   ├── download-to-downloads.ps1  # [Git] Math/Reasoning GGUF downloader helper
+│   ├── ui/
+│   │   └── cloud-config.html      # [Git] Monochrome 3-page Cloud Router & Search Config GUI
 │   └── src/
 │       ├── OllamaToolProxy.cs     # [Git] Offline OpenAI <-> Ollama proxy source
+│       ├── CloudRouterProxy.cs    # [Git] Multi-dialect Cloud Waterfall Router & SPA server
 │       ├── PortableQaKit.cs       # [Git] safe-shell, qa-env, qa-api, qa-db source
-│       └── PortableMcpServer.cs   # [Git] Stdio JSON-RPC 2.0 MCP server source
+│       └── PortableMcpServer.cs   # [Git] Stdio JSON-RPC 2.0 MCP server + web_search/fetch
 ├── agent/
 │   ├── config/opencode/
 │   │   ├── AGENTS.md              # [Git] Agent discipline, sandbox & memory rules

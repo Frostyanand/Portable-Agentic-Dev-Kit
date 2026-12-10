@@ -875,6 +875,45 @@ namespace PortableMcp
                     "portable_stop",
                     "Cleanly stop portable Ollama (11435), Tool Proxy, any tracked qa-env dev servers, lingering agent-browser processes, and release active agentic-dev-kit leases on Jarvis Core.",
                     MakeSchema(new Dictionary<string, object>(), null)
+                ),
+                ToolDef(
+                    "web_search",
+                    "Search the live web using configured search APIs (Tavily, Exa, Brave, Serper) with automatic zero-key DuckDuckGo/Bing fallback.",
+                    MakeSchema(
+                        new Dictionary<string, object>
+                        {
+                            { "query", Prop("string", "Search query string.") },
+                            { "max_results", Prop("integer", "Maximum number of search results to return (default 8, max 15).") }
+                        },
+                        new[] { "query" }
+                    )
+                ),
+                ToolDef(
+                    "web_fetch",
+                    "Fetch a web page or API doc URL and extract clean readable text/markdown (supports Firecrawl key if configured, plus built-in HTML-to-text extraction with offset pagination).",
+                    MakeSchema(
+                        new Dictionary<string, object>
+                        {
+                            { "url", Prop("string", "HTTP/HTTPS URL to fetch.") },
+                            { "max_chars", Prop("integer", "Maximum characters to return (default 16000).") },
+                            { "offset", Prop("integer", "Character offset for paginating long pages (default 0).") }
+                        },
+                        new[] { "url" }
+                    )
+                ),
+                ToolDef(
+                    "deep_web_research",
+                    "Perform multi-query deep web research: searches across topic/queries, deduplicates top URLs, fetches pages concurrently, and returns structured findings.",
+                    MakeSchema(
+                        new Dictionary<string, object>
+                        {
+                            { "topic", Prop("string", "Main research topic or question.") },
+                            { "queries", ArrayProp("Optional list of specific search queries (1-4 queries). If omitted, searches topic directly.") },
+                            { "max_pages", Prop("integer", "Maximum top pages to fetch & extract (default 5, max 8).") },
+                            { "max_chars_per_page", Prop("integer", "Max extracted chars per fetched page (default 8000).") }
+                        },
+                        new[] { "topic" }
+                    )
                 )
             };
 
@@ -919,6 +958,12 @@ namespace PortableMcp
                         return ToolInspectTaskResult(args);
                     case "portable_stop":
                         return ToolStop(args);
+                    case "web_search":
+                        return ToolWebSearch(args);
+                    case "web_fetch":
+                        return ToolWebFetch(args);
+                    case "deep_web_research":
+                        return ToolDeepWebResearch(args);
                     default:
                         return ToolResult(new Dictionary<string, object>
                         {
@@ -1687,6 +1732,574 @@ namespace PortableMcp
             }, !ok);
         }
 
+        private List<Dictionary<string, string>> LoadOrderedSearchKeys()
+        {
+            var list = new List<Dictionary<string, string>>();
+            try
+            {
+                string cfgPath = Path.Combine(_kitRoot, "agent", "config", "cloud_tiers.json");
+                if (File.Exists(cfgPath))
+                {
+                    var doc = JsonUtil.TryParseAny(File.ReadAllText(cfgPath, Encoding.UTF8)) as Dictionary<string, object>;
+                    if (doc != null && doc.ContainsKey("search_keys"))
+                    {
+                        var arr = doc["search_keys"] as object[];
+                        if (arr == null && doc["search_keys"] is System.Collections.ArrayList)
+                            arr = ((System.Collections.ArrayList)doc["search_keys"]).ToArray();
+                        if (arr != null)
+                        {
+                            foreach (var item in arr)
+                            {
+                                var sd = item as Dictionary<string, object>;
+                                if (sd == null) continue;
+                                if (!JsonUtil.GetBool(sd, "enabled", true)) continue;
+                                string prov = JsonUtil.GetStr(sd, "provider", "").Trim().ToLowerInvariant();
+                                string key = JsonUtil.GetStr(sd, "api_key", "").Trim();
+                                string label = JsonUtil.GetStr(sd, "label", prov);
+                                if (!string.IsNullOrWhiteSpace(prov) && !string.IsNullOrWhiteSpace(key))
+                                {
+                                    list.Add(new Dictionary<string, string>
+                                    {
+                                        { "provider", prov },
+                                        { "api_key", key },
+                                        { "label", label }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if (list.Count == 0 && doc != null)
+                    {
+                        var search = JsonUtil.GetDict(doc, "search");
+                        if (search != null)
+                        {
+                            var map = new[] {
+                                new[] { "tavily_api_key", "tavily" },
+                                new[] { "exa_api_key", "exa" },
+                                new[] { "brave_api_key", "brave" },
+                                new[] { "serper_api_key", "serper" },
+                                new[] { "firecrawl_api_key", "firecrawl" }
+                            };
+                            foreach (var m in map)
+                            {
+                                string v = JsonUtil.GetStr(search, m[0], "").Trim();
+                                if (!string.IsNullOrWhiteSpace(v))
+                                {
+                                    list.Add(new Dictionary<string, string>
+                                    {
+                                        { "provider", m[1] },
+                                        { "api_key", v },
+                                        { "label", m[1] }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        private static string HttpDo(string method, string url, string jsonBody, Dictionary<string, string> headers, int timeoutMs, out int statusCode)
+        {
+            statusCode = 0;
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = method;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+            req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+            req.AllowAutoRedirect = true;
+            if (headers != null)
+            {
+                foreach (var kv in headers)
+                {
+                    try { req.Headers[kv.Key] = kv.Value; } catch { }
+                }
+            }
+            if (jsonBody != null)
+            {
+                req.ContentType = "application/json; charset=utf-8";
+                byte[] b = Encoding.UTF8.GetBytes(jsonBody);
+                req.ContentLength = b.Length;
+                using (var s = req.GetRequestStream()) s.Write(b, 0, b.Length);
+            }
+            try
+            {
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    statusCode = (int)resp.StatusCode;
+                    return sr.ReadToEnd();
+                }
+            }
+            catch (WebException wex)
+            {
+                if (wex.Response is HttpWebResponse)
+                {
+                    using (var r = (HttpWebResponse)wex.Response)
+                    using (var sr = new StreamReader(r.GetResponseStream(), Encoding.UTF8))
+                    {
+                        statusCode = (int)r.StatusCode;
+                        return sr.ReadToEnd();
+                    }
+                }
+                throw;
+            }
+        }
+
+        private List<Dictionary<string, object>> ExecuteSearchWaterfall(string query, int maxResults, out string usedProvider, out List<string> warnings)
+        {
+            usedProvider = "none";
+            warnings = new List<string>();
+            var orderedKeys = LoadOrderedSearchKeys();
+
+            foreach (var sk in orderedKeys)
+            {
+                string prov = sk["provider"];
+                string apiKey = sk["api_key"];
+                string label = sk["label"];
+                if (prov == "firecrawl") continue;
+
+                try
+                {
+                    if (prov == "tavily")
+                    {
+                        int st;
+                        string body = JsonUtil.Serialize(new Dictionary<string, object>
+                        {
+                            { "api_key", apiKey },
+                            { "query", query },
+                            { "max_results", maxResults },
+                            { "search_depth", "advanced" }
+                        });
+                        string raw = HttpDo("POST", "https://api.tavily.com/search", body, null, 20000, out st);
+                        var doc = JsonUtil.TryParseAny(raw) as Dictionary<string, object>;
+                        var arr = doc != null && doc.ContainsKey("results") ? doc["results"] as object[] : null;
+                        if (st >= 200 && st < 300 && arr != null)
+                        {
+                            var outList = new List<Dictionary<string, object>>();
+                            foreach (var item in arr)
+                            {
+                                var d = item as Dictionary<string, object>;
+                                if (d == null) continue;
+                                outList.Add(new Dictionary<string, object>
+                                {
+                                    { "title", JsonUtil.GetStr(d, "title") },
+                                    { "url", JsonUtil.GetStr(d, "url") },
+                                    { "snippet", JsonUtil.GetStr(d, "content") }
+                                });
+                            }
+                            usedProvider = "tavily (" + label + ")";
+                            return outList;
+                        }
+                        warnings.Add(label + " HTTP " + st);
+                    }
+                    else if (prov == "exa")
+                    {
+                        int st;
+                        string body = JsonUtil.Serialize(new Dictionary<string, object>
+                        {
+                            { "query", query },
+                            { "numResults", maxResults },
+                            { "type", "auto" },
+                            { "contents", new Dictionary<string, object> { { "text", new Dictionary<string, object> { { "maxCharacters", 800 } } } } }
+                        });
+                        var hdr = new Dictionary<string, string> { { "x-api-key", apiKey } };
+                        string raw = HttpDo("POST", "https://api.exa.ai/search", body, hdr, 20000, out st);
+                        var doc = JsonUtil.TryParseAny(raw) as Dictionary<string, object>;
+                        var arr = doc != null && doc.ContainsKey("results") ? doc["results"] as object[] : null;
+                        if (st >= 200 && st < 300 && arr != null)
+                        {
+                            var outList = new List<Dictionary<string, object>>();
+                            foreach (var item in arr)
+                            {
+                                var d = item as Dictionary<string, object>;
+                                if (d == null) continue;
+                                outList.Add(new Dictionary<string, object>
+                                {
+                                    { "title", JsonUtil.GetStr(d, "title") },
+                                    { "url", JsonUtil.GetStr(d, "url") },
+                                    { "snippet", JsonUtil.GetStr(d, "text") }
+                                });
+                            }
+                            usedProvider = "exa (" + label + ")";
+                            return outList;
+                        }
+                        warnings.Add(label + " HTTP " + st);
+                    }
+                    else if (prov == "brave")
+                    {
+                        int st;
+                        var hdr = new Dictionary<string, string> { { "X-Subscription-Token", apiKey }, { "Accept", "application/json" } };
+                        string url = "https://api.search.brave.com/res/v1/web/search?q=" + Uri.EscapeDataString(query) + "&count=" + maxResults;
+                        string raw = HttpDo("GET", url, null, hdr, 20000, out st);
+                        var doc = JsonUtil.TryParseAny(raw) as Dictionary<string, object>;
+                        var web = doc != null ? JsonUtil.GetDict(doc, "web") : null;
+                        var arr = web != null && web.ContainsKey("results") ? web["results"] as object[] : null;
+                        if (st >= 200 && st < 300 && arr != null)
+                        {
+                            var outList = new List<Dictionary<string, object>>();
+                            foreach (var item in arr)
+                            {
+                                var d = item as Dictionary<string, object>;
+                                if (d == null) continue;
+                                outList.Add(new Dictionary<string, object>
+                                {
+                                    { "title", JsonUtil.GetStr(d, "title") },
+                                    { "url", JsonUtil.GetStr(d, "url") },
+                                    { "snippet", JsonUtil.GetStr(d, "description") }
+                                });
+                            }
+                            usedProvider = "brave (" + label + ")";
+                            return outList;
+                        }
+                        warnings.Add(label + " HTTP " + st);
+                    }
+                    else if (prov == "serper")
+                    {
+                        int st;
+                        var hdr = new Dictionary<string, string> { { "X-API-KEY", apiKey } };
+                        string body = JsonUtil.Serialize(new Dictionary<string, object> { { "q", query }, { "num", maxResults } });
+                        string raw = HttpDo("POST", "https://google.serper.dev/search", body, hdr, 20000, out st);
+                        var doc = JsonUtil.TryParseAny(raw) as Dictionary<string, object>;
+                        var arr = doc != null && doc.ContainsKey("organic") ? doc["organic"] as object[] : null;
+                        if (st >= 200 && st < 300 && arr != null)
+                        {
+                            var outList = new List<Dictionary<string, object>>();
+                            foreach (var item in arr)
+                            {
+                                var d = item as Dictionary<string, object>;
+                                if (d == null) continue;
+                                outList.Add(new Dictionary<string, object>
+                                {
+                                    { "title", JsonUtil.GetStr(d, "title") },
+                                    { "url", JsonUtil.GetStr(d, "link") },
+                                    { "snippet", JsonUtil.GetStr(d, "snippet") }
+                                });
+                            }
+                            usedProvider = "serper (" + label + ")";
+                            return outList;
+                        }
+                        warnings.Add(label + " HTTP " + st);
+                    }
+                }
+                catch (Exception ex) { warnings.Add(label + ": " + ex.Message); }
+            }
+
+            // Zero-key DuckDuckGo HTML fallback
+            try
+            {
+                int st;
+                string ddgUrl = "https://html.duckduckgo.com/html/?q=" + Uri.EscapeDataString(query);
+                string html = HttpDo("GET", ddgUrl, null, null, 20000, out st);
+                if (st >= 200 && st < 300 && !string.IsNullOrEmpty(html))
+                {
+                    var ddgResults = ParseDuckDuckGoHtml(html, maxResults);
+                    if (ddgResults.Count > 0)
+                    {
+                        usedProvider = "duckduckgo-free";
+                        return ddgResults;
+                    }
+                }
+                warnings.Add("duckduckgo HTTP " + st + " (0 parsed results)");
+            }
+            catch (Exception ex) { warnings.Add("duckduckgo: " + ex.Message); }
+
+            // Zero-key Bing HTML secondary fallback
+            try
+            {
+                int st;
+                string bingUrl = "https://www.bing.com/search?q=" + Uri.EscapeDataString(query);
+                string html = HttpDo("GET", bingUrl, null, null, 20000, out st);
+                if (st >= 200 && st < 300 && !string.IsNullOrEmpty(html))
+                {
+                    var bingResults = ParseBingHtml(html, maxResults);
+                    if (bingResults.Count > 0)
+                    {
+                        usedProvider = "bing-free";
+                        return bingResults;
+                    }
+                }
+                warnings.Add("bing HTTP " + st);
+            }
+            catch (Exception ex) { warnings.Add("bing: " + ex.Message); }
+
+            return new List<Dictionary<string, object>>();
+        }
+
+        private static List<Dictionary<string, object>> ParseDuckDuckGoHtml(string html, int maxResults)
+        {
+            var list = new List<Dictionary<string, object>>();
+            var linkRx = new Regex("<a[^>]*class=\"[^\"]*result__a[^\"]*\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            var snipRx = new Regex("<a[^>]*class=\"[^\"]*result__snippet[^\"]*\"[^>]*>(.*?)</a>|<div[^>]*class=\"[^\"]*result__snippet[^\"]*\"[^>]*>(.*?)</div>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            var links = linkRx.Matches(html);
+            var snips = snipRx.Matches(html);
+            for (int i = 0; i < links.Count && list.Count < maxResults; i++)
+            {
+                string rawHref = WebUtility.HtmlDecode(links[i].Groups[1].Value);
+                string title = CleanHtmlInline(links[i].Groups[2].Value);
+                string url = UnwrapDdgUrl(rawHref);
+                if (string.IsNullOrWhiteSpace(url) || url.StartsWith("/")) continue;
+                string snippet = i < snips.Count ? CleanHtmlInline(!string.IsNullOrEmpty(snips[i].Groups[1].Value) ? snips[i].Groups[1].Value : snips[i].Groups[2].Value) : "";
+                list.Add(new Dictionary<string, object>
+                {
+                    { "title", title },
+                    { "url", url },
+                    { "snippet", snippet }
+                });
+            }
+            return list;
+        }
+
+        private static string UnwrapDdgUrl(string href)
+        {
+            if (href.StartsWith("//")) href = "https:" + href;
+            int idx = href.IndexOf("uddg=", StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                string sub = href.Substring(idx + 5);
+                int amp = sub.IndexOf('&');
+                if (amp >= 0) sub = sub.Substring(0, amp);
+                return Uri.UnescapeDataString(sub);
+            }
+            return href;
+        }
+
+        private static List<Dictionary<string, object>> ParseBingHtml(string html, int maxResults)
+        {
+            var list = new List<Dictionary<string, object>>();
+            var blockRx = new Regex("<li class=\"b_algo\"[^>]*>(.*?)</li>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            var aRx = new Regex("<h2[^>]*>\\s*<a[^>]*href=\"(https?://[^\"]+)\"[^>]*>(.*?)</a>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            var pRx = new Regex("<p[^>]*>(.*?)</p>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            foreach (Match bm in blockRx.Matches(html))
+            {
+                if (list.Count >= maxResults) break;
+                var am = aRx.Match(bm.Groups[1].Value);
+                if (!am.Success) continue;
+                var pm = pRx.Match(bm.Groups[1].Value);
+                list.Add(new Dictionary<string, object>
+                {
+                    { "title", CleanHtmlInline(am.Groups[2].Value) },
+                    { "url", WebUtility.HtmlDecode(am.Groups[1].Value) },
+                    { "snippet", pm.Success ? CleanHtmlInline(pm.Groups[1].Value) : "" }
+                });
+            }
+            return list;
+        }
+
+        private static string CleanHtmlInline(string s)
+        {
+            string noTags = Regex.Replace(s ?? "", "<[^>]+>", " ");
+            return Regex.Replace(WebUtility.HtmlDecode(noTags), "\\s+", " ").Trim();
+        }
+
+        private static string HtmlToCleanText(string html, out string title)
+        {
+            title = "";
+            if (string.IsNullOrEmpty(html)) return "";
+            var tm = Regex.Match(html, "<title[^>]*>(.*?)</title>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            if (tm.Success) title = CleanHtmlInline(tm.Groups[1].Value);
+
+            string s = Regex.Replace(html, "<(script|style|noscript|svg|iframe)[^>]*>.*?</\\1>", " ", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            s = Regex.Replace(s, "<!--.*?-->", " ", RegexOptions.Singleline);
+            s = Regex.Replace(s, "<(h[1-6])[^>]*>(.*?)</\\1>", "\n## $2\n", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            s = Regex.Replace(s, "<li[^>]*>(.*?)</li>", "\n- $1", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            s = Regex.Replace(s, "<a[^>]*href=\"(https?://[^\"]+)\"[^>]*>(.*?)</a>", " $2 ($1) ", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            s = Regex.Replace(s, "<(br|p|div|tr|section|article|header|footer)[^>]*>", "\n", RegexOptions.IgnoreCase);
+            s = Regex.Replace(s, "<[^>]+>", " ");
+            s = WebUtility.HtmlDecode(s);
+            s = Regex.Replace(s, "[ \\t\\r]+", " ");
+            s = Regex.Replace(s, "\\n\\s*\\n+", "\n\n");
+            return s.Trim();
+        }
+
+        private Dictionary<string, object> FetchSingleUrl(string url, int maxChars, int offset)
+        {
+            var orderedKeys = LoadOrderedSearchKeys();
+            string title = "";
+            string fullText = "";
+            string methodUsed = "direct-http";
+
+            foreach (var sk in orderedKeys)
+            {
+                if (sk["provider"] != "firecrawl") continue;
+                try
+                {
+                    int st;
+                    var hdr = new Dictionary<string, string> { { "Authorization", "Bearer " + sk["api_key"] } };
+                    string body = JsonUtil.Serialize(new Dictionary<string, object>
+                    {
+                        { "url", url },
+                        { "formats", new[] { "markdown" } }
+                    });
+                    string raw = HttpDo("POST", "https://api.firecrawl.dev/v1/scrape", body, hdr, 25000, out st);
+                    var doc = JsonUtil.TryParseAny(raw) as Dictionary<string, object>;
+                    var data = doc != null ? JsonUtil.GetDict(doc, "data") : null;
+                    if (st >= 200 && st < 300 && data != null && !string.IsNullOrEmpty(JsonUtil.GetStr(data, "markdown")))
+                    {
+                        fullText = JsonUtil.GetStr(data, "markdown");
+                        var meta = JsonUtil.GetDict(data, "metadata");
+                        if (meta != null) title = JsonUtil.GetStr(meta, "title");
+                        methodUsed = "firecrawl (" + sk["label"] + ")";
+                        break;
+                    }
+                }
+                catch { }
+            }
+
+            if (string.IsNullOrEmpty(fullText))
+            {
+                int st;
+                string raw = HttpDo("GET", url, null, null, 20000, out st);
+                if (st < 200 || st >= 400)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", false },
+                        { "url", url },
+                        { "status", st },
+                        { "error", "HTTP " + st }
+                    };
+                }
+                if (raw.TrimStart().StartsWith("{") || raw.TrimStart().StartsWith("["))
+                    fullText = raw;
+                else
+                    fullText = HtmlToCleanText(raw, out title);
+            }
+
+            int totalLen = fullText.Length;
+            if (offset < 0) offset = 0;
+            if (offset >= totalLen) offset = 0;
+            int take = Math.Min(maxChars, Math.Max(0, totalLen - offset));
+            string slice = fullText.Substring(offset, take);
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "url", url },
+                { "title", title },
+                { "method", methodUsed },
+                { "total_chars", totalLen },
+                { "offset", offset },
+                { "returned_chars", slice.Length },
+                { "has_more", (offset + slice.Length) < totalLen },
+                { "content", slice }
+            };
+        }
+
+        private Dictionary<string, object> ToolWebSearch(Dictionary<string, object> args)
+        {
+            string query = JsonUtil.GetStr(args, "query");
+            if (string.IsNullOrWhiteSpace(query)) throw new ArgumentException("query is required");
+            int maxResults = Math.Min(15, Math.Max(1, JsonUtil.GetInt(args, "max_results", 8)));
+            string provider;
+            List<string> warnings;
+            var results = ExecuteSearchWaterfall(query, maxResults, out provider, out warnings);
+            return ToolResult(new Dictionary<string, object>
+            {
+                { "ok", results.Count > 0 },
+                { "provider", provider },
+                { "query", query },
+                { "count", results.Count },
+                { "results", results },
+                { "warnings", warnings }
+            }, results.Count == 0);
+        }
+
+        private Dictionary<string, object> ToolWebFetch(Dictionary<string, object> args)
+        {
+            string url = JsonUtil.GetStr(args, "url");
+            if (string.IsNullOrWhiteSpace(url)) throw new ArgumentException("url is required");
+            int maxChars = Math.Min(64000, Math.Max(500, JsonUtil.GetInt(args, "max_chars", 16000)));
+            int offset = Math.Max(0, JsonUtil.GetInt(args, "offset", 0));
+            var res = FetchSingleUrl(url, maxChars, offset);
+            return ToolResult(res, !JsonUtil.GetBool(res, "ok", false));
+        }
+
+        private Dictionary<string, object> ToolDeepWebResearch(Dictionary<string, object> args)
+        {
+            string topic = JsonUtil.GetStr(args, "topic");
+            if (string.IsNullOrWhiteSpace(topic)) throw new ArgumentException("topic is required");
+            var queries = JsonUtil.GetStrList(args, "queries");
+            if (queries.Count == 0) queries.Add(topic);
+            if (queries.Count > 4) queries = queries.GetRange(0, 4);
+
+            int maxPages = Math.Min(8, Math.Max(1, JsonUtil.GetInt(args, "max_pages", 5)));
+            int maxCharsPerPage = Math.Min(20000, Math.Max(1000, JsonUtil.GetInt(args, "max_chars_per_page", 8000)));
+
+            var allResults = new List<Dictionary<string, object>>();
+            var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var providersUsed = new List<string>();
+            var warnings = new List<string>();
+
+            foreach (var q in queries)
+            {
+                string prov;
+                List<string> warns;
+                var rList = ExecuteSearchWaterfall(q, 6, out prov, out warns);
+                if (!providersUsed.Contains(prov)) providersUsed.Add(prov);
+                warnings.AddRange(warns);
+                foreach (var r in rList)
+                {
+                    string u = JsonUtil.GetStr(r, "url");
+                    if (!string.IsNullOrWhiteSpace(u) && seenUrls.Add(u))
+                    {
+                        r["query"] = q;
+                        allResults.Add(r);
+                    }
+                }
+            }
+
+            int toFetch = Math.Min(maxPages, allResults.Count);
+            var fetchedPages = new Dictionary<string, object>[toFetch];
+            if (toFetch > 0)
+            {
+                using (var done = new CountdownEvent(toFetch))
+                {
+                    for (int i = 0; i < toFetch; i++)
+                    {
+                        int idx = i;
+                        ThreadPool.QueueUserWorkItem(delegate
+                        {
+                            try
+                            {
+                                string u = JsonUtil.GetStr(allResults[idx], "url");
+                                var f = FetchSingleUrl(u, maxCharsPerPage, 0);
+                                f["search_title"] = JsonUtil.GetStr(allResults[idx], "title");
+                                f["search_snippet"] = JsonUtil.GetStr(allResults[idx], "snippet");
+                                fetchedPages[idx] = f;
+                            }
+                            catch (Exception ex)
+                            {
+                                fetchedPages[idx] = new Dictionary<string, object>
+                                {
+                                    { "ok", false },
+                                    { "url", JsonUtil.GetStr(allResults[idx], "url") },
+                                    { "error", ex.Message }
+                                };
+                            }
+                            finally { done.Signal(); }
+                        });
+                    }
+                    done.Wait(45000);
+                }
+            }
+
+            return ToolResult(new Dictionary<string, object>
+            {
+                { "ok", allResults.Count > 0 },
+                { "topic", topic },
+                { "queries_run", queries },
+                { "providers", providersUsed },
+                { "total_unique_results", allResults.Count },
+                { "fetched_pages", fetchedPages },
+                { "additional_links", allResults.Count > toFetch ? allResults.GetRange(toFetch, allResults.Count - toFetch) : new List<Dictionary<string, object>>() },
+                { "warnings", warnings }
+            }, allResults.Count == 0);
+        }
+
         private static string PsQuote(string s)
         {
             return "'" + (s ?? "").Replace("'", "''") + "'";
@@ -1825,6 +2438,14 @@ namespace PortableMcp
 
         public static int Main(string[] args)
         {
+            try
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)3072 | (SecurityProtocolType)12288;
+            }
+            catch
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            }
             string explicitRoot = "";
             string defaultWs = "";
             string logPath = "";

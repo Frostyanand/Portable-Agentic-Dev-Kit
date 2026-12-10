@@ -58,6 +58,8 @@ $RequiredDirs = @(
     $CacheBinDir,
     $OpenCodeConfigDir,
     (Join-Path $OpenCodeConfigDir "commands"),
+    (Join-Path $AgentRoot "config\opencode_cloud"),
+    (Join-Path $AgentRoot "config\opencode_cloud\commands"),
     (Join-Path $AgentRoot "data"),
     (Join-Path $AgentRoot "home"),
     (Join-Path $AgentRoot "state"),
@@ -216,6 +218,16 @@ if (Test-Path $McpSrc) {
     Write-Host "  [OK] Built MCP server: agent\bin\portable-mcp.exe." -ForegroundColor Green
 }
 
+$CloudRouterSrc = Join-Path $PSScriptRoot "src\CloudRouterProxy.cs"
+$CloudRouterExe = Join-Path $AgentBinDir "cloud-router.exe"
+if (Test-Path $CloudRouterSrc) {
+    & $cscExe /nologo /target:exe "/out:$CloudRouterExe" /r:System.Web.Extensions.dll $CloudRouterSrc
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $CloudRouterExe)) {
+        throw "Failed to compile CloudRouterProxy.cs (exit $LASTEXITCODE)"
+    }
+    Write-Host "  [OK] Built Cloud Waterfall Router: agent\bin\cloud-router.exe." -ForegroundColor Green
+}
+
 # 5. Initialize Default Portable Configs
 Write-Host "`n[5/6] Initializing default OpenCode portable configs..." -ForegroundColor Yellow
 $ActiveWorkspacePath = Join-Path $OpenCodeConfigDir "ACTIVE_WORKSPACE.md"
@@ -304,4 +316,4 @@ $checkOk = if ($SkipModelPrompt -or $installedSet.Count -eq 0) { & $checkScript 
 if (-not $checkOk) {
     Write-Host "Setup verification reported an action item above." -ForegroundColor Yellow
 }
-Write-Host "`nSetup complete! Launch Standalone via RUN_AGENT_LOCAL.bat / RUN_CHAT.bat or MCP+Core via MCP_SERVER.bat." -ForegroundColor Green
+Write-Host "`nSetup complete! Launch Local via RUN_AGENT_LOCAL.bat / RUN_CHAT.bat, Cloud via RUN_AGENT_CLOUD.bat (GUI: CLOUD_CONFIG.bat), or MCP+Core via MCP_SERVER.bat." -ForegroundColor Green

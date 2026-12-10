@@ -1,0 +1,1533 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Cloud Router</title>
+<style>
+  :root {
+    --bg: #000000;
+    --surface: #0a0a0a;
+    --surface-2: #121212;
+    --border: #222222;
+    --border-strong: #383838;
+    --text: #ffffff;
+    --text-2: #b3b3b3;
+    --muted: #737373;
+    --dim: #404040;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Single Top Navbar */
+  .navbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: rgba(0, 0, 0, 0.94);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+  }
+  .nav-inner {
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 0 24px;
+    height: 54px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+  }
+  .nav-brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    font-size: 12px;
+    text-transform: uppercase;
+  }
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #ffffff;
+    display: inline-block;
+  }
+  .status-dot.offline { background: #525252; }
+  .nav-meta {
+    color: var(--muted);
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 11px;
+    font-weight: 400;
+    letter-spacing: 0;
+  }
+  .nav-tabs {
+    display: flex;
+    align-items: stretch;
+    gap: 24px;
+    height: 54px;
+  }
+  .nav-tab {
+    background: none;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 500;
+    padding: 0 2px;
+    cursor: pointer;
+    transition: color 0.15s, border-color 0.15s;
+  }
+  .nav-tab:hover { color: var(--text-2); background: none; }
+  .nav-tab.active {
+    color: var(--text);
+    border-bottom-color: var(--text);
+  }
+  .nav-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Controls */
+  button {
+    cursor: pointer;
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    font-family: inherit;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button:hover { background: #1c1c1c; border-color: #555555; }
+  button:disabled { opacity: 0.35; cursor: default; }
+  button.primary {
+    background: #ffffff;
+    color: #000000;
+    border-color: #ffffff;
+    font-weight: 600;
+  }
+  button.primary:hover { background: #e5e5e5; border-color: #e5e5e5; }
+  button.ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-2);
+  }
+  button.ghost:hover { background: var(--surface-2); border-color: var(--border); color: var(--text); }
+  button.sm { padding: 4px 9px; font-size: 11px; }
+
+  input, select, textarea {
+    width: 100%;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 12.5px;
+    font-family: inherit;
+    outline: none;
+    transition: border-color 0.12s;
+  }
+  input:focus, select:focus, textarea:focus { border-color: #ffffff; }
+  textarea { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; resize: vertical; }
+  label {
+    display: block;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted);
+    margin-bottom: 5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  /* Layout */
+  .page {
+    display: none;
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 24px 24px 56px;
+  }
+  .page.active { display: block; }
+  .section-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 16px;
+    flex-wrap: wrap;
+  }
+  .section-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .section-sub {
+    margin: 2px 0 0;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 18px;
+  }
+  .split {
+    display: grid;
+    grid-template-columns: 360px 1fr;
+    gap: 20px;
+    align-items: start;
+  }
+  @media (max-width: 920px) {
+    .split { grid-template-columns: 1fr; }
+  }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
+  @media (max-width: 640px) {
+    .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  }
+  .field { margin-bottom: 12px; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; color: var(--text-2); font-size: 12px; }
+  .check input { width: auto; accent-color: #ffffff; }
+
+  /* Routing Topology & Animated Packet Flow */
+  .flow-panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 18px 12px;
+    margin-bottom: 20px;
+  }
+  .flow-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .flow-controls {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .flow-canvas-wrap {
+    width: 100%;
+    overflow-x: auto;
+  }
+  svg.flow-svg {
+    width: 100%;
+    min-width: 680px;
+    display: block;
+  }
+  @keyframes dashFlow {
+    from { stroke-dashoffset: 24; }
+    to { stroke-dashoffset: 0; }
+  }
+  .active-wire {
+    stroke: #ffffff;
+    stroke-width: 1.5;
+    stroke-dasharray: 4 4;
+    animation: dashFlow 0.7s linear infinite;
+  }
+  .fallback-wire {
+    stroke: #333333;
+    stroke-width: 1;
+    stroke-dasharray: 3 4;
+  }
+  .cooldown-wire {
+    stroke: #222222;
+    stroke-width: 1;
+    stroke-dasharray: 2 5;
+  }
+
+  /* Ordered Waterfall Rows */
+  .list { display: flex; flex-direction: column; gap: 8px; }
+  .item-row {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 12px 14px;
+    display: grid;
+    grid-template-columns: 38px 1fr auto;
+    gap: 12px;
+    align-items: center;
+    transition: border-color 0.12s, opacity 0.12s;
+  }
+  .item-row:hover { border-color: var(--border-strong); }
+  .item-row.disabled { opacity: 0.42; }
+  .item-row.dragging { opacity: 0.35; border-style: dashed; border-color: #ffffff; }
+  .item-row.drag-over { border-color: #ffffff; }
+  .rank-box {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    cursor: grab;
+    user-select: none;
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-2);
+    border-right: 1px solid var(--border);
+    padding-right: 10px;
+    height: 100%;
+  }
+  .item-title {
+    font-weight: 600;
+    font-size: 13.5px;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .item-sub {
+    margin-top: 3px;
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .mono { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; }
+  .state-text {
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 11px;
+    color: var(--text-2);
+    border-left: 1px solid var(--border-strong);
+    padding-left: 8px;
+  }
+  .state-text.active { color: #ffffff; }
+  .state-text.dim { color: var(--muted); }
+  .item-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+  /* Keys & Models Page */
+  .key-card {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 12px 14px;
+    cursor: pointer;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .key-card:hover { border-color: var(--border-strong); }
+  .key-card.selected { border-color: #ffffff; background: #161616; }
+  .key-card-title { font-weight: 600; font-size: 13px; color: var(--text); }
+  .key-card-desc { font-size: 12px; color: var(--text-2); margin-top: 2px; }
+  .key-card-meta { font-size: 11px; color: var(--muted); margin-top: 6px; font-family: ui-monospace, Consolas, monospace; }
+
+  .divider { height: 1px; background: var(--border); margin: 16px 0; }
+  .log-box {
+    margin-top: 20px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .log-lines {
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 11px;
+    color: var(--muted);
+    max-height: 130px;
+    overflow-y: auto;
+  }
+  .log-line { padding: 2px 0; border-bottom: 1px solid #141414; }
+  .log-line:last-child { border-bottom: none; }
+  .log-line strong { color: var(--text-2); font-weight: 500; }
+
+  .notice {
+    margin-top: 10px;
+    padding: 9px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    background: var(--bg);
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 11.5px;
+    color: var(--text-2);
+    display: none;
+  }
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    z-index: 60;
+    background: #141414;
+    border: 1px solid #ffffff;
+    color: #ffffff;
+    padding: 9px 14px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    display: none;
+  }
+  details summary {
+    cursor: pointer;
+    color: var(--text-2);
+    font-size: 12px;
+    margin: 6px 0;
+  }
+  .empty-state {
+    padding: 28px 16px;
+    text-align: center;
+    color: var(--muted);
+    border: 1px dashed var(--border);
+    border-radius: 7px;
+  }
+</style>
+</head>
+<body>
+
+<nav class="navbar">
+  <div class="nav-inner">
+    <div class="nav-brand">
+      <span id="statusDot" class="status-dot"></span>
+      <span>CLOUD ROUTER</span>
+      <span id="navStats" class="nav-meta">127.0.0.1:11437 · 0 req</span>
+    </div>
+    <div class="nav-tabs">
+      <button class="nav-tab active" data-page="overview" onclick="switchPage('overview', this)">Overview</button>
+      <button class="nav-tab" data-page="keys" onclick="switchPage('keys', this)">Keys &amp; Models</button>
+      <button class="nav-tab" data-page="search" onclick="switchPage('search', this)">Deep Search</button>
+    </div>
+    <div class="nav-actions">
+      <button class="sm ghost" onclick="resetCooldowns()">Reset Cooldowns</button>
+      <button class="sm primary" onclick="saveConfig()">Save</button>
+    </div>
+  </div>
+</nav>
+
+<!-- ==================== PAGE 1: OVERVIEW ==================== -->
+<section id="page-overview" class="page active">
+  <div class="flow-panel">
+    <div class="flow-header">
+      <div>
+        <div style="font-weight:600; font-size:14px;">Active Routing &amp; Fallback Topology</div>
+        <div class="section-sub" id="activeSummary">No active tiers configured</div>
+      </div>
+      <div class="flow-controls">
+        <div style="min-width:210px;">
+          <select id="routingMode" onchange="onRoutingChange()">
+            <option value="waterfall">Auto Waterfall (Top → Bottom)</option>
+            <option value="pinned">Pin Specific Tier</option>
+          </select>
+        </div>
+        <div id="pinnedWrap" style="min-width:240px; display:none;">
+          <select id="selectedTierId" onchange="onPinnedChange()"></select>
+        </div>
+        <label class="check">
+          <input type="checkbox" id="fallbackFromPinned" checked onchange="saveConfig(true)" />
+          <span>Cascade on failure</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="flow-canvas-wrap">
+      <svg id="flowSvg" class="flow-svg" viewBox="0 0 920 260" height="260"></svg>
+    </div>
+  </div>
+
+  <div class="section-head">
+    <div>
+      <h2 class="section-title">Waterfall Priority Order</h2>
+      <p class="section-sub">Drag rows or use ↑ / ↓ to define exact failover order across accounts and models.</p>
+    </div>
+    <button onclick="switchPage('keys', document.querySelector('[data-page=keys]'))">+ Add Key or Model</button>
+  </div>
+
+  <div id="waterfallList" class="list"></div>
+  <div id="waterfallEmpty" class="empty-state" style="display:none;">
+    No models in the waterfall yet. Go to <strong>Keys &amp; Models</strong> to add an API key and attach models.
+  </div>
+
+  <div class="log-box">
+    <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+      <span style="font-size:11px; font-weight:600; letter-spacing:0.06em; text-transform:uppercase; color:var(--muted);">Router Event Stream</span>
+      <span id="logMeta" class="nav-meta"></span>
+    </div>
+    <div id="eventsBox" class="log-lines">Waiting for requests...</div>
+  </div>
+</section>
+
+<!-- ==================== PAGE 2: KEYS & MODELS ==================== -->
+<section id="page-keys" class="page">
+  <div class="section-head">
+    <div>
+      <h2 class="section-title">API Keys &amp; Models</h2>
+      <p class="section-sub">Add multiple account keys per provider with notes, then attach one or more models to each key.</p>
+    </div>
+    <button class="primary" onclick="openNewKeyMode()">+ New API Key</button>
+  </div>
+
+  <div class="split">
+    <!-- Left: Keys list -->
+    <div style="display:flex; flex-direction:column; gap:10px;">
+      <div id="keysList" class="list"></div>
+      <div id="keysEmpty" class="empty-state" style="display:none;">
+        No API keys added yet. Fill out the form on the right to add your first account key.
+      </div>
+    </div>
+
+    <!-- Right: Selected Key Editor + Models under that key -->
+    <div class="panel">
+      <div class="row" style="justify-content:space-between; margin-bottom:14px;">
+        <h3 id="keyFormHeading" style="margin:0; font-size:14px; font-weight:600;">Add API Key Account</h3>
+        <button id="btnDeleteKey" class="sm ghost" style="display:none;" onclick="deleteSelectedKey()">Delete Key</button>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label>Provider Preset</label>
+          <select id="kPreset" onchange="applyKeyPreset()"></select>
+        </div>
+        <div class="field">
+          <label>API Dialect</label>
+          <select id="kDialect">
+            <option value="openai">OpenAI-Compatible</option>
+            <option value="anthropic">Anthropic Messages</option>
+            <option value="gemini">Google Gemini Native</option>
+            <option value="azure-openai">Azure OpenAI</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label>Account Label</label>
+          <input type="text" id="kLabel" placeholder="e.g. OpenRouter Acct 1" />
+        </div>
+        <div class="field">
+          <label>Account Description / Notes</label>
+          <input type="text" id="kDesc" placeholder="e.g. Personal paid key, $15 limit" />
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label>Base URL</label>
+          <input type="text" id="kBaseUrl" placeholder="https://openrouter.ai/api/v1" />
+        </div>
+        <div class="field">
+          <label>API Key</label>
+          <div class="row">
+            <input type="password" id="kApiKey" placeholder="sk-... / AIza..." />
+            <button type="button" class="sm" onclick="toggleInputVis('kApiKey')">Show</button>
+          </div>
+        </div>
+      </div>
+
+      <details>
+        <summary>Advanced Account Headers / Azure Version</summary>
+        <div class="grid-2" style="margin-top:8px;">
+          <div class="field"><label>Azure API Version</label><input type="text" id="kAzureVer" value="2024-10-21" /></div>
+          <div class="field"><label>Custom Headers (JSON)</label><input type="text" id="kHeaders" placeholder='{"X-Custom":"value"}' /></div>
+        </div>
+      </details>
+
+      <div class="row" style="justify-content:flex-end; margin-top:10px;">
+        <button class="primary" onclick="saveKeyAccount()" id="btnSaveKey">Save API Key</button>
+      </div>
+
+      <!-- Models attached to selected key -->
+      <div id="keyModelsSection" style="display:none;">
+        <div class="divider"></div>
+        <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+          <div>
+            <div style="font-weight:600; font-size:13.5px;">Models Served by This Key</div>
+            <div class="section-sub">Each model added here becomes an independent item you can order in the Overview waterfall.</div>
+          </div>
+        </div>
+
+        <div id="keyModelsList" class="list" style="margin-bottom:14px;"></div>
+
+        <div style="background:var(--bg); border:1px solid var(--border); border-radius:7px; padding:12px;">
+          <div style="font-size:12px; font-weight:600; margin-bottom:10px;" id="modelFormTitle">Add Model to This Key</div>
+          <div class="grid-3">
+            <div class="field">
+              <label>Model ID</label>
+              <input type="text" id="mModel" placeholder="e.g. deepseek/deepseek-chat" />
+            </div>
+            <div class="field">
+              <label>Display Name (optional)</label>
+              <input type="text" id="mName" placeholder="e.g. DeepSeek V3" />
+            </div>
+            <div class="field">
+              <label>Reasoning Effort (OpenAI)</label>
+              <select id="mEffort">
+                <option value="">Default</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+            </div>
+          </div>
+          <div class="grid-3">
+            <div class="field"><label>Context Limit</label><input type="number" id="mCtx" value="128000" /></div>
+            <div class="field"><label>Max Output</label><input type="number" id="mOut" value="16384" /></div>
+            <div class="field"><label>Thinking Budget</label><input type="number" id="mThinkBudget" value="8192" /></div>
+          </div>
+          <div class="row" style="justify-content:space-between; flex-wrap:wrap;">
+            <div class="row" style="gap:14px;">
+              <label class="check"><input type="checkbox" id="mThinking" /><span>Native Thinking</span></label>
+              <label class="check"><input type="checkbox" id="mMaxComp" /><span>Use max_completion_tokens</span></label>
+            </div>
+            <div class="row">
+              <button type="button" class="sm" onclick="testModelDraft()">Test</button>
+              <button type="button" class="sm" id="btnCancelModelEdit" style="display:none;" onclick="resetModelForm()">Cancel</button>
+              <button type="button" class="sm primary" id="btnSaveModel" onclick="saveModelToKey()">Add Model</button>
+            </div>
+          </div>
+          <div id="modelTestBox" class="notice"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== PAGE 3: DEEP SEARCH ==================== -->
+<section id="page-search" class="page">
+  <div class="section-head">
+    <div>
+      <h2 class="section-title">Deep Web Search &amp; Page Fetch</h2>
+      <p class="section-sub">Search requests try enabled keys top-to-bottom, then fall back to built-in DuckDuckGo/Bing and direct page fetch.</p>
+    </div>
+  </div>
+
+  <div class="split">
+    <div style="display:flex; flex-direction:column; gap:14px;">
+      <div class="panel">
+        <div style="font-weight:600; font-size:13.5px; margin-bottom:12px;" id="searchFormTitle">Add Search / Scrape Key</div>
+        <div class="field">
+          <label>Search Provider</label>
+          <select id="sProvider">
+            <option value="tavily">Tavily Search</option>
+            <option value="exa">Exa Search</option>
+            <option value="brave">Brave Search</option>
+            <option value="serper">Serper (Google)</option>
+            <option value="firecrawl">Firecrawl (Page Fetch)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Key Label</label>
+          <input type="text" id="sLabel" placeholder="e.g. Tavily Personal" />
+        </div>
+        <div class="field">
+          <label>Account Description / Notes</label>
+          <input type="text" id="sDesc" placeholder="e.g. 1,000 req/mo free tier" />
+        </div>
+        <div class="field">
+          <label>API Key</label>
+          <div class="row">
+            <input type="password" id="sApiKey" placeholder="tvly-... / exa-... / key" />
+            <button type="button" class="sm" onclick="toggleInputVis('sApiKey')">Show</button>
+          </div>
+        </div>
+        <div class="row" style="justify-content:space-between;">
+          <button type="button" class="sm" onclick="testSearchDraft()">Test Key</button>
+          <div class="row">
+            <button type="button" class="sm" id="btnCancelSearchEdit" style="display:none;" onclick="resetSearchForm()">Cancel</button>
+            <button type="button" class="sm primary" id="btnSaveSearch" onclick="saveSearchKey()">Add Search Key</button>
+          </div>
+        </div>
+        <div id="searchTestBox" class="notice"></div>
+      </div>
+
+      <div class="panel">
+        <div style="font-weight:600; font-size:13.5px; margin-bottom:10px;">Router Cooldown &amp; Timeout Policy</div>
+        <div class="grid-2">
+          <div class="field"><label>429 Cooldown (sec)</label><input type="number" id="cdRate" value="60" /></div>
+          <div class="field"><label>5xx Cooldown (sec)</label><input type="number" id="cdErr" value="25" /></div>
+          <div class="field"><label>Auth/Quota Cooldown (sec)</label><input type="number" id="cdAuth" value="300" /></div>
+          <div class="field"><label>Request Timeout (sec)</label><input type="number" id="reqTimeout" value="180" /></div>
+        </div>
+        <div class="row" style="justify-content:flex-end;">
+          <button class="sm" onclick="saveConfig()">Apply Policy</button>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div id="searchKeysList" class="list"></div>
+      <div id="searchKeysEmpty" class="empty-state" style="display:none;">
+        No search API keys configured. Built-in DuckDuckGo/Bing search and direct HTTP page reading remain available automatically.
+      </div>
+    </div>
+  </div>
+</section>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let cfg = {
+  routing_mode: "waterfall",
+  selected_tier_id: "",
+  fallback_from_pinned: true,
+  cooldown_rate_limit_sec: 60,
+  cooldown_error_sec: 25,
+  cooldown_auth_sec: 300,
+  request_timeout_sec: 180,
+  keys: [],
+  search_keys: [],
+  search: {},
+  tiers: []
+};
+let presets = [];
+let statusData = null;
+let selectedKeyId = "";
+let editingTierId = "";
+let editingSearchId = "";
+let dragFromIdx = -1;
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => { el.style.display = "none"; }, 2600);
+}
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+}
+
+function toggleInputVis(id) {
+  const el = document.getElementById(id);
+  el.type = el.type === "password" ? "text" : "password";
+}
+
+function switchPage(name, btn) {
+  document.querySelectorAll(".page").forEach(p => p.classList.remove("active"));
+  document.querySelectorAll(".nav-tab").forEach(t => t.classList.remove("active"));
+  document.getElementById("page-" + name).classList.add("active");
+  if (btn) btn.classList.add("active");
+}
+
+async function init() {
+  const [pRes, cRes] = await Promise.all([
+    fetch("/api/presets").then(r => r.json()),
+    fetch("/api/config").then(r => r.json())
+  ]);
+  presets = pRes.presets || [];
+  document.getElementById("kPreset").innerHTML = presets.map((p, i) => `<option value="${i}">${esc(p.label)}</option>`).join("");
+
+  if (cRes.config) cfg = cRes.config;
+  normalizeCfgArrays();
+
+  if (cfg.keys.length > 0) selectKey(cfg.keys[0].id);
+  else openNewKeyMode();
+
+  hydrateFields();
+  renderAll();
+  pollStatus();
+  setInterval(pollStatus, 2200);
+}
+
+function normalizeCfgArrays() {
+  if (!cfg.keys) cfg.keys = [];
+  if (!cfg.tiers) cfg.tiers = [];
+  if (!cfg.search_keys) cfg.search_keys = [];
+  if (!cfg.search) cfg.search = {};
+}
+
+function hydrateFields() {
+  document.getElementById("routingMode").value = cfg.routing_mode || "waterfall";
+  document.getElementById("fallbackFromPinned").checked = cfg.fallback_from_pinned !== false;
+  document.getElementById("cdRate").value = cfg.cooldown_rate_limit_sec || 60;
+  document.getElementById("cdErr").value = cfg.cooldown_error_sec || 25;
+  document.getElementById("cdAuth").value = cfg.cooldown_auth_sec || 300;
+  document.getElementById("reqTimeout").value = cfg.request_timeout_sec || 180;
+  refreshPinnedSelect();
+  onRoutingChange(true);
+}
+
+function onRoutingChange(skipSave) {
+  const mode = document.getElementById("routingMode").value;
+  document.getElementById("pinnedWrap").style.display = (mode === "pinned") ? "block" : "none";
+  if (!skipSave) saveConfig(true);
+}
+
+function onPinnedChange() {
+  saveConfig(true);
+}
+
+function refreshPinnedSelect() {
+  const sel = document.getElementById("selectedTierId");
+  const cur = cfg.selected_tier_id || "";
+  sel.innerHTML = (cfg.tiers || []).map((t, i) => {
+    const kl = getKeyLabel(t);
+    return `<option value="${esc(t.id)}">${String(i+1).padStart(2,"0")} · ${esc(t.model)} (${esc(kl)})</option>`;
+  }).join("");
+  if (cur) sel.value = cur;
+}
+
+function getKeyObj(keyId) {
+  return (cfg.keys || []).find(k => k.id === keyId) || null;
+}
+
+function getKeyLabel(t) {
+  const k = getKeyObj(t.key_id);
+  return (k && k.label) ? k.label : (t.key_label || t.provider || "Direct");
+}
+
+function getKeyDesc(t) {
+  const k = getKeyObj(t.key_id);
+  return (k && k.description) ? k.description : "";
+}
+
+function renderAll() {
+  refreshPinnedSelect();
+  renderFlowDiagram();
+  renderWaterfallList();
+  renderKeysList();
+  renderKeyModels();
+  renderSearchKeys();
+}
+
+/* ==================== PAGE 1: OVERVIEW & PACKET FLOW ==================== */
+
+function resolveOrderedActiveCandidateIndex() {
+  const tiers = cfg.tiers || [];
+  if (tiers.length === 0) return -1;
+  const stMap = {};
+  if (statusData && statusData.tiers) statusData.tiers.forEach(s => { stMap[s.id] = s; });
+
+  const mode = document.getElementById("routingMode").value;
+  const pinnedId = document.getElementById("selectedTierId").value;
+
+  let orderIndices = tiers.map((_, i) => i).filter(i => tiers[i].enabled !== false);
+  if (mode === "pinned" && pinnedId) {
+    const pIdx = orderIndices.findIndex(i => tiers[i].id === pinnedId);
+    if (pIdx >= 0) {
+      const p = orderIndices[pIdx];
+      const rest = orderIndices.filter((_, k) => k !== pIdx);
+      orderIndices = cfg.fallback_from_pinned !== false ? [p, ...rest] : [p];
+    }
+  }
+  if (orderIndices.length === 0) return -1;
+  for (const idx of orderIndices) {
+    const st = stMap[tiers[idx].id];
+    if (!st || !st.in_cooldown) return idx;
+  }
+  return orderIndices[0];
+}
+
+function renderFlowDiagram() {
+  const svg = document.getElementById("flowSvg");
+  const tiers = cfg.tiers || [];
+  const summaryEl = document.getElementById("activeSummary");
+
+  if (tiers.length === 0) {
+    summaryEl.textContent = "No models configured in waterfall";
+    svg.setAttribute("viewBox", "0 0 920 150");
+    svg.setAttribute("height", "150");
+    svg.innerHTML = `
+      <rect x="24" y="45" width="210" height="58" rx="6" fill="#0a0a0a" stroke="#383838"/>
+      <text x="42" y="70" fill="#ffffff" font-size="12" font-weight="600">OPENCODE HARNESS</text>
+      <text x="42" y="88" fill="#737373" font-size="11">Awaiting configured tiers</text>
+      <line x1="234" y1="74" x2="540" y2="74" stroke="#222222" stroke-dasharray="3 4"/>
+      <rect x="540" y="45" width="350" height="58" rx="6" fill="#0a0a0a" stroke="#222222" stroke-dasharray="4 4"/>
+      <text x="560" y="78" fill="#737373" font-size="12">Add an API key &amp; model under Keys &amp; Models</text>`;
+    return;
+  }
+
+  const stMap = {};
+  if (statusData && statusData.tiers) statusData.tiers.forEach(s => { stMap[s.id] = s; });
+  const activeIdx = resolveOrderedActiveCandidateIndex();
+  const visible = tiers.slice(0, 6);
+  const rowH = 54;
+  const height = Math.max(170, visible.length * rowH + 26);
+  svg.setAttribute("viewBox", `0 0 920 ${height}`);
+  svg.setAttribute("height", String(height));
+
+  const srcX = 20, srcW = 220, srcH = 74;
+  const srcY = Math.round((height - srcH) / 2);
+  const dstX = 470, dstW = 426, dstH = 42;
+  const mode = document.getElementById("routingMode").value;
+
+  if (activeIdx >= 0 && tiers[activeIdx]) {
+    const at = tiers[activeIdx];
+    summaryEl.textContent = `Active target: #${activeIdx + 1} ${at.model} via ${getKeyLabel(at)}`;
+  } else {
+    summaryEl.textContent = "All configured tiers are currently disabled";
+  }
+
+  let out = `
+    <defs>
+      <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+        <feGaussianBlur stdDeviation="2" result="blur"/>
+        <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+      </filter>
+    </defs>
+    <rect x="${srcX}" y="${srcY}" width="${srcW}" height="${srcH}" rx="6" fill="#0d0d0d" stroke="#ffffff" stroke-width="1.2"/>
+    <text x="${srcX + 16}" y="${srcY + 26}" fill="#ffffff" font-size="11.5" font-weight="600" letter-spacing="0.06em">CLOUD ROUTER</text>
+    <text x="${srcX + 16}" y="${srcY + 45}" fill="#a3a3a3" font-size="11">${mode === "pinned" ? "Pinned + Cascade" : "Waterfall Top → Down"}</text>
+    <text x="${srcX + 16}" y="${srcY + 61}" fill="#737373" font-size="10.5" font-family="ui-monospace,Consolas,monospace">${statusData ? statusData.total_requests : 0} req · ${statusData ? statusData.total_failovers : 0} failovers</text>
+  `;
+
+  // Draw standby/cooldown paths first, active path last (on top)
+  const pathsSvg = [];
+  const activeSvg = [];
+  const nodesSvg = [];
+
+  visible.forEach((t, i) => {
+    const y = 14 + i * rowH;
+    const cy = y + dstH / 2;
+    const sx = srcX + srcW;
+    const sy = srcY + srcH / 2;
+    const c1 = sx + 90;
+    const c2 = dstX - 90;
+    const d = `M ${sx} ${sy} C ${c1} ${sy}, ${c2} ${cy}, ${dstX} ${cy}`;
+
+    const st = stMap[t.id];
+    const isOff = (t.enabled === false);
+    const inCool = !!(st && st.in_cooldown);
+    const isActive = (i === activeIdx && !isOff);
+
+    const kLabel = getKeyLabel(t);
+    const titleTxt = `${String(i + 1).padStart(2, "0")}  ${t.model}`;
+    const subTxt = `${kLabel} · ${t.provider}`;
+    let stateLabel = isOff ? "OFF" : (inCool ? `COOLDOWN ${st.cooldown_remaining_sec}s` : (isActive ? "ACTIVE" : "STANDBY"));
+
+    if (isActive) {
+      activeSvg.push(`<path id="activePath" d="${d}" fill="none" class="active-wire"/>`);
+      activeSvg.push(`
+        <circle r="3" fill="#ffffff" filter="url(#glow)">
+          <animateMotion dur="1.6s" repeatCount="indefinite" path="${d}" />
+        </circle>
+        <circle r="2.2" fill="#a3a3a3">
+          <animateMotion dur="1.6s" begin="0.53s" repeatCount="indefinite" path="${d}" />
+        </circle>
+        <circle r="2.2" fill="#ffffff">
+          <animateMotion dur="1.6s" begin="1.06s" repeatCount="indefinite" path="${d}" />
+        </circle>
+      `);
+    } else {
+      const cls = (inCool || isOff) ? "cooldown-wire" : "fallback-wire";
+      pathsSvg.push(`<path d="${d}" fill="none" class="${cls}"/>`);
+    }
+
+    const stroke = isActive ? "#ffffff" : (inCool || isOff ? "#1f1f1f" : "#333333");
+    const fill = isActive ? "#121212" : "#080808";
+    const textCol = (isOff || inCool) ? "#666666" : "#ffffff";
+    const stateCol = isActive ? "#ffffff" : "#737373";
+
+    nodesSvg.push(`
+      <g>
+        <rect x="${dstX}" y="${y}" width="${dstW}" height="${dstH}" rx="6" fill="${fill}" stroke="${stroke}" stroke-width="${isActive ? 1.4 : 1}"/>
+        <text x="${dstX + 14}" y="${y + 17}" fill="${textCol}" font-size="12" font-weight="600">${esc(titleTxt.slice(0, 38))}</text>
+        <text x="${dstX + 14}" y="${y + 33}" fill="#737373" font-size="10.5">${esc(subTxt.slice(0, 44))}</text>
+        <text x="${dstX + dstW - 14}" y="${y + 25}" text-anchor="end" fill="${stateCol}" font-size="10" font-family="ui-monospace,Consolas,monospace" font-weight="600">${esc(stateLabel)}</text>
+      </g>
+    `);
+  });
+
+  if (tiers.length > 6) {
+    nodesSvg.push(`<text x="${dstX + 14}" y="${height - 4}" fill="#737373" font-size="10.5">+ ${tiers.length - 6} additional standby tier(s) below</text>`);
+  }
+
+  svg.innerHTML = out + pathsSvg.join("") + activeSvg.join("") + nodesSvg.join("");
+}
+
+function renderWaterfallList() {
+  const listEl = document.getElementById("waterfallList");
+  const emptyEl = document.getElementById("waterfallEmpty");
+  const tiers = cfg.tiers || [];
+
+  if (tiers.length === 0) {
+    listEl.innerHTML = "";
+    emptyEl.style.display = "block";
+    return;
+  }
+  emptyEl.style.display = "none";
+
+  const stMap = {};
+  if (statusData && statusData.tiers) statusData.tiers.forEach(s => { stMap[s.id] = s; });
+  const activeIdx = resolveOrderedActiveCandidateIndex();
+
+  listEl.innerHTML = tiers.map((t, idx) => {
+    const st = stMap[t.id];
+    const kl = getKeyLabel(t);
+    const kd = getKeyDesc(t);
+    const inCool = !!(st && st.in_cooldown);
+    let stateTxt = "STANDBY";
+    let stateCls = "dim";
+    if (t.enabled === false) { stateTxt = "DISABLED"; }
+    else if (inCool) { stateTxt = `COOLDOWN ${st.cooldown_remaining_sec}s (HTTP ${st.last_status})`; }
+    else if (idx === activeIdx) { stateTxt = "ACTIVE TARGET"; stateCls = "active"; }
+    else if (st && st.success_count > 0) { stateTxt = `READY · ${st.success_count} OK`; }
+
+    const errLine = (st && st.last_error) ? `<div class="mono" style="color:#a3a3a3; margin-top:4px;">Last error (${st.last_status}): ${esc(st.last_error.slice(0, 140))}</div>` : "";
+    return `
+      <div class="item-row ${t.enabled === false ? "disabled" : ""}" draggable="true"
+           ondragstart="wfDragStart(${idx}, event)" ondragover="wfDragOver(event, this)"
+           ondragleave="this.classList.remove('drag-over')" ondrop="wfDrop(${idx}, event, this)"
+           ondragend="wfDragEnd()">
+        <div class="rank-box" title="Drag to reorder">${String(idx + 1).padStart(2, "0")}</div>
+        <div style="min-width:0;">
+          <div class="item-title">
+            <span>${esc(t.model)}</span>
+            <span class="state-text ${stateCls}">${esc(stateTxt)}</span>
+          </div>
+          <div class="item-sub">
+            <span style="color:var(--text-2);">${esc(kl)}</span>
+            ${kd ? `<span>(${esc(kd)})</span>` : ""}
+            <span class="mono">· ${esc(t.provider)} · ${esc(t.dialect)} · ${Math.round((t.context_limit||128000)/1000)}K ctx</span>
+          </div>
+          ${errLine}
+        </div>
+        <div class="item-actions">
+          <button class="sm" onclick="moveTier(${idx}, -1)" ${idx === 0 ? "disabled" : ""}>↑</button>
+          <button class="sm" onclick="moveTier(${idx}, 1)" ${idx === tiers.length - 1 ? "disabled" : ""}>↓</button>
+          <button class="sm" onclick="testTierById('${esc(t.id)}')">Test</button>
+          <button class="sm" onclick="toggleTier('${esc(t.id)}')">${t.enabled === false ? "Enable" : "Disable"}</button>
+          <button class="sm ghost" onclick="removeTier('${esc(t.id)}')">Remove</button>
+        </div>
+      </div>`;
+  }).join("");
+}
+
+function wfDragStart(idx, ev) { dragFromIdx = idx; ev.currentTarget.classList.add("dragging"); }
+function wfDragOver(ev, el) { ev.preventDefault(); el.classList.add("drag-over"); }
+function wfDrop(toIdx, ev, el) {
+  ev.preventDefault();
+  el.classList.remove("drag-over");
+  if (dragFromIdx < 0 || dragFromIdx === toIdx) return;
+  const item = cfg.tiers.splice(dragFromIdx, 1)[0];
+  cfg.tiers.splice(toIdx, 0, item);
+  dragFromIdx = -1;
+  renderAll();
+  saveConfig(true);
+}
+function wfDragEnd() { dragFromIdx = -1; document.querySelectorAll(".item-row").forEach(e => e.classList.remove("dragging", "drag-over")); }
+
+function moveTier(idx, delta) {
+  const n = idx + delta;
+  if (n < 0 || n >= cfg.tiers.length) return;
+  const tmp = cfg.tiers[idx];
+  cfg.tiers[idx] = cfg.tiers[n];
+  cfg.tiers[n] = tmp;
+  renderAll();
+  saveConfig(true);
+}
+
+function toggleTier(id) {
+  const t = cfg.tiers.find(x => x.id === id);
+  if (!t) return;
+  t.enabled = (t.enabled === false);
+  renderAll();
+  saveConfig(true);
+}
+
+function removeTier(id) {
+  cfg.tiers = cfg.tiers.filter(x => x.id !== id);
+  renderAll();
+  saveConfig(true);
+}
+
+async function testTierById(id) {
+  const t = cfg.tiers.find(x => x.id === id);
+  if (!t) return;
+  toast(`Testing ${t.model}...`);
+  const res = await fetch("/api/test-tier", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(t)
+  }).then(r => r.json());
+  if (res.ok) toast(`OK (${res.latency_ms}ms): "${res.reply}"`);
+  else toast(`Failed HTTP ${res.status}: ${res.error}`);
+}
+
+/* ==================== PAGE 2: KEYS & MODELS ==================== */
+
+function openNewKeyMode() {
+  selectedKeyId = "";
+  editingTierId = "";
+  document.getElementById("keyFormHeading").textContent = "Add API Key Account";
+  document.getElementById("btnDeleteKey").style.display = "none";
+  document.getElementById("btnSaveKey").textContent = "Save API Key";
+  document.getElementById("keyModelsSection").style.display = "none";
+  document.getElementById("kPreset").value = "0";
+  document.getElementById("kLabel").value = "";
+  document.getElementById("kDesc").value = "";
+  document.getElementById("kApiKey").value = "";
+  document.getElementById("kAzureVer").value = "2024-10-21";
+  document.getElementById("kHeaders").value = "";
+  applyKeyPreset();
+  renderKeysList();
+}
+
+function applyKeyPreset() {
+  const p = presets[parseInt(document.getElementById("kPreset").value, 10) || 0];
+  if (!p) return;
+  document.getElementById("kDialect").value = p.dialect;
+  document.getElementById("kBaseUrl").value = p.base_url;
+  if (!selectedKeyId) {
+    document.getElementById("mModel").value = p.sample_model || "";
+    document.getElementById("mCtx").value = p.context_limit || 128000;
+    document.getElementById("mOut").value = p.output_limit || 16384;
+  }
+}
+
+function selectKey(id) {
+  const k = getKeyObj(id);
+  if (!k) return;
+  selectedKeyId = id;
+  editingTierId = "";
+  document.getElementById("keyFormHeading").textContent = `Account: ${k.label}`;
+  document.getElementById("btnDeleteKey").style.display = "inline-block";
+  document.getElementById("btnSaveKey").textContent = "Update API Key";
+  document.getElementById("keyModelsSection").style.display = "block";
+
+  const pIdx = presets.findIndex(p => p.provider === k.provider);
+  if (pIdx >= 0) document.getElementById("kPreset").value = String(pIdx);
+  document.getElementById("kDialect").value = k.dialect || "openai";
+  document.getElementById("kLabel").value = k.label || "";
+  document.getElementById("kDesc").value = k.description || "";
+  document.getElementById("kBaseUrl").value = k.base_url || "";
+  document.getElementById("kApiKey").value = k.api_key || "";
+  document.getElementById("kAzureVer").value = k.api_version || "2024-10-21";
+  document.getElementById("kHeaders").value = k.custom_headers_json || "";
+
+  resetModelForm();
+  const p = presets[pIdx >= 0 ? pIdx : 0];
+  if (p) {
+    document.getElementById("mCtx").value = p.context_limit || 128000;
+    document.getElementById("mOut").value = p.output_limit || 16384;
+  }
+  renderKeysList();
+  renderKeyModels();
+}
+
+function renderKeysList() {
+  const el = document.getElementById("keysList");
+  const empty = document.getElementById("keysEmpty");
+  if (cfg.keys.length === 0) {
+    el.innerHTML = "";
+    empty.style.display = "block";
+    return;
+  }
+  empty.style.display = "none";
+
+  el.innerHTML = cfg.keys.map(k => {
+    const count = cfg.tiers.filter(t => t.key_id === k.id).length;
+    const mask = k.api_key ? ("••••" + k.api_key.slice(-4)) : "no key";
+    return `
+      <div class="key-card ${k.id === selectedKeyId ? "selected" : ""}" onclick="selectKey('${esc(k.id)}')">
+        <div class="key-card-title">${esc(k.label)}</div>
+        ${k.description ? `<div class="key-card-desc">${esc(k.description)}</div>` : ""}
+        <div class="key-card-meta">${esc(k.provider)} · ${esc(k.dialect)} · ${mask} · ${count} model(s)</div>
+      </div>`;
+  }).join("");
+}
+
+async function saveKeyAccount() {
+  const p = presets[parseInt(document.getElementById("kPreset").value, 10) || 0] || { provider: "custom-openai" };
+  const label = document.getElementById("kLabel").value.trim();
+  const baseUrl = document.getElementById("kBaseUrl").value.trim().replace(/\/+$/, "");
+  if (!label || !baseUrl) {
+    toast("Account Label and Base URL are required.");
+    return;
+  }
+  const existing = selectedKeyId ? getKeyObj(selectedKeyId) : null;
+  const keyObj = {
+    id: existing ? existing.id : ("key-" + Date.now().toString(36)),
+    label,
+    description: document.getElementById("kDesc").value.trim(),
+    provider: existing ? (presets[parseInt(document.getElementById("kPreset").value, 10)]?.provider || existing.provider) : p.provider,
+    dialect: document.getElementById("kDialect").value,
+    base_url: baseUrl,
+    api_key: document.getElementById("kApiKey").value.trim(),
+    api_version: document.getElementById("kAzureVer").value.trim() || "2024-10-21",
+    custom_headers_json: document.getElementById("kHeaders").value.trim()
+  };
+
+  if (existing) {
+    const idx = cfg.keys.findIndex(k => k.id === existing.id);
+    cfg.keys[idx] = keyObj;
+    // Propagate updated account info to all tiers using this key
+    cfg.tiers.forEach(t => {
+      if (t.key_id === keyObj.id) {
+        t.key_label = keyObj.label;
+        t.provider = keyObj.provider;
+        t.dialect = keyObj.dialect;
+        t.base_url = keyObj.base_url;
+        t.api_key = keyObj.api_key;
+        t.api_version = keyObj.api_version;
+        t.custom_headers_json = keyObj.custom_headers_json;
+      }
+    });
+  } else {
+    cfg.keys.push(keyObj);
+  }
+
+  await saveConfig(true);
+  selectKey(keyObj.id);
+  toast(existing ? "Account key updated." : "Account key saved. Now add model(s) below.");
+}
+
+async function deleteSelectedKey() {
+  if (!selectedKeyId) return;
+  cfg.keys = cfg.keys.filter(k => k.id !== selectedKeyId);
+  cfg.tiers = cfg.tiers.filter(t => t.key_id !== selectedKeyId);
+  await saveConfig(true);
+  if (cfg.keys.length > 0) selectKey(cfg.keys[0].id);
+  else openNewKeyMode();
+  renderAll();
+  toast("API key and its models removed.");
+}
+
+function renderKeyModels() {
+  const list = document.getElementById("keyModelsList");
+  const k = getKeyObj(selectedKeyId);
+  if (!k) { list.innerHTML = ""; return; }
+
+  const linked = cfg.tiers.filter(t => t.key_id === k.id);
+  if (linked.length === 0) {
+    list.innerHTML = `<div class="empty-state">No models attached to this key yet. Add one below.</div>`;
+    return;
+  }
+
+  list.innerHTML = linked.map(t => {
+    const rank = cfg.tiers.findIndex(x => x.id === t.id) + 1;
+    return `
+      <div class="item-row" style="grid-template-columns: 1fr auto;">
+        <div style="min-width:0;">
+          <div class="item-title">
+            <span>${esc(t.model)}</span>
+            <span class="state-text">Waterfall #${String(rank).padStart(2, "0")}</span>
+          </div>
+          <div class="item-sub mono">
+            ${t.name && t.name !== t.model ? `${esc(t.name)} · ` : ""}${Math.round((t.context_limit||128000)/1000)}K ctx · ${t.output_limit} out${t.thinking_enabled ? " · thinking" : ""}
+          </div>
+        </div>
+        <div class="item-actions">
+          <button class="sm" onclick="testTierById('${esc(t.id)}')">Test</button>
+          <button class="sm" onclick="editModelTier('${esc(t.id)}')">Edit</button>
+          <button class="sm ghost" onclick="removeTier('${esc(t.id)}')">Remove</button>
+        </div>
+      </div>`;
+  }).join("");
+}
+
+function resetModelForm() {
+  editingTierId = "";
+  document.getElementById("modelFormTitle").textContent = "Add Model to This Key";
+  document.getElementById("btnSaveModel").textContent = "Add Model";
+  document.getElementById("btnCancelModelEdit").style.display = "none";
+  document.getElementById("mModel").value = "";
+  document.getElementById("mName").value = "";
+  document.getElementById("mEffort").value = "";
+  document.getElementById("mThinking").checked = false;
+  document.getElementById("mMaxComp").checked = false;
+  document.getElementById("mThinkBudget").value = "8192";
+  document.getElementById("modelTestBox").style.display = "none";
+}
+
+function editModelTier(tierId) {
+  const t = cfg.tiers.find(x => x.id === tierId);
+  if (!t) return;
+  editingTierId = t.id;
+  document.getElementById("modelFormTitle").textContent = `Edit Model: ${t.model}`;
+  document.getElementById("btnSaveModel").textContent = "Update Model";
+  document.getElementById("btnCancelModelEdit").style.display = "inline-block";
+  document.getElementById("mModel").value = t.model || "";
+  document.getElementById("mName").value = t.name || "";
+  document.getElementById("mCtx").value = t.context_limit || 128000;
+  document.getElementById("mOut").value = t.output_limit || 16384;
+  document.getElementById("mEffort").value = t.reasoning_effort || "";
+  document.getElementById("mThinking").checked = !!t.thinking_enabled;
+  document.getElementById("mThinkBudget").value = t.thinking_budget || 8192;
+  document.getElementById("mMaxComp").checked = !!t.use_max_completion_tokens;
+}
+
+function buildModelDraft() {
+  const k = getKeyObj(selectedKeyId);
+  if (!k) { toast("Save or select an API key first."); return null; }
+  const model = document.getElementById("mModel").value.trim();
+  if (!model) { toast("Model ID is required."); return null; }
+  const name = document.getElementById("mName").value.trim() || model;
+  return {
+    id: editingTierId || ("tier-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5)),
+    key_id: k.id,
+    key_label: k.label,
+    name,
+    provider: k.provider,
+    dialect: k.dialect,
+    base_url: k.base_url,
+    api_key: k.api_key,
+    api_version: k.api_version,
+    custom_headers_json: k.custom_headers_json,
+    model,
+    enabled: true,
+    context_limit: parseInt(document.getElementById("mCtx").value, 10) || 128000,
+    output_limit: parseInt(document.getElementById("mOut").value, 10) || 16384,
+    reasoning_effort: document.getElementById("mEffort").value,
+    thinking_enabled: document.getElementById("mThinking").checked,
+    thinking_budget: parseInt(document.getElementById("mThinkBudget").value, 10) || 8192,
+    use_max_completion_tokens: document.getElementById("mMaxComp").checked
+  };
+}
+
+async function saveModelToKey() {
+  const draft = buildModelDraft();
+  if (!draft) return;
+  if (editingTierId) {
+    const idx = cfg.tiers.findIndex(x => x.id === editingTierId);
+    if (idx >= 0) {
+      draft.enabled = cfg.tiers[idx].enabled;
+      cfg.tiers[idx] = draft;
+    }
+  } else {
+    cfg.tiers.push(draft);
+  }
+  await saveConfig(true);
+  resetModelForm();
+  renderAll();
+  toast(editingTierId ? "Model updated." : "Model added to waterfall.");
+}
+
+async function testModelDraft() {
+  const draft = buildModelDraft();
+  if (!draft) return;
+  const box = document.getElementById("modelTestBox");
+  box.style.display = "block";
+  box.textContent = `Testing ${draft.model} via ${draft.key_label}...`;
+  const res = await fetch("/api/test-tier", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(draft)
+  }).then(r => r.json());
+  box.textContent = res.ok
+    ? `[OK HTTP ${res.status}] ${res.latency_ms}ms — "${res.reply}"`
+    : `[FAILED HTTP ${res.status}] (${res.latency_ms}ms) ${res.error}`;
+}
+
+/* ==================== PAGE 3: DEEP SEARCH ==================== */
+
+function renderSearchKeys() {
+  const list = document.getElementById("searchKeysList");
+  const empty = document.getElementById("searchKeysEmpty");
+  const sks = cfg.search_keys || [];
+  if (sks.length === 0) {
+    list.innerHTML = "";
+    empty.style.display = "block";
+    return;
+  }
+  empty.style.display = "none";
+
+  list.innerHTML = sks.map((s, idx) => {
+    const mask = s.api_key ? ("••••" + s.api_key.slice(-4)) : "empty";
+    return `
+      <div class="item-row ${s.enabled === false ? "disabled" : ""}">
+        <div class="rank-box">${String(idx + 1).padStart(2, "0")}</div>
+        <div style="min-width:0;">
+          <div class="item-title">
+            <span>${esc(s.label || s.provider)}</span>
+            <span class="state-text">${esc(s.provider.toUpperCase())}</span>
+          </div>
+          <div class="item-sub">
+            ${s.description ? `<span>${esc(s.description)} · </span>` : ""}
+            <span class="mono">${mask}</span>
+          </div>
+        </div>
+        <div class="item-actions">
+          <button class="sm" onclick="moveSearchKey(${idx}, -1)" ${idx === 0 ? "disabled" : ""}>↑</button>
+          <button class="sm" onclick="moveSearchKey(${idx}, 1)" ${idx === sks.length - 1 ? "disabled" : ""}>↓</button>
+          <button class="sm" onclick="testSearchById('${esc(s.id)}')">Test</button>
+          <button class="sm" onclick="editSearchKey('${esc(s.id)}')">Edit</button>
+          <button class="sm" onclick="toggleSearchKey('${esc(s.id)}')">${s.enabled === false ? "Enable" : "Disable"}</button>
+          <button class="sm ghost" onclick="deleteSearchKey('${esc(s.id)}')">Remove</button>
+        </div>
+      </div>`;
+  }).join("");
+}
+
+function resetSearchForm() {
+  editingSearchId = "";
+  document.getElementById("searchFormTitle").textContent = "Add Search / Scrape Key";
+  document.getElementById("btnSaveSearch").textContent = "Add Search Key";
+  document.getElementById("btnCancelSearchEdit").style.display = "none";
+  document.getElementById("sLabel").value = "";
+  document.getElementById("sDesc").value = "";
+  document.getElementById("sApiKey").value = "";
+  document.getElementById("searchTestBox").style.display = "none";
+}
+
+function editSearchKey(id) {
+  const s = (cfg.search_keys || []).find(x => x.id === id);
+  if (!s) return;
+  editingSearchId = s.id;
+  document.getElementById("searchFormTitle").textContent = `Edit Search Key: ${s.label}`;
+  document.getElementById("btnSaveSearch").textContent = "Update Search Key";
+  document.getElementById("btnCancelSearchEdit").style.display = "inline-block";
+  document.getElementById("sProvider").value = s.provider;
+  document.getElementById("sLabel").value = s.label;
+  document.getElementById("sDesc").value = s.description || "";
+  document.getElementById("sApiKey").value = s.api_key || "";
+}
+
+async function saveSearchKey() {
+  const prov = document.getElementById("sProvider").value;
+  const key = document.getElementById("sApiKey").value.trim();
+  const label = document.getElementById("sLabel").value.trim() || `${prov} key`;
+  if (!key) { toast("API Key is required."); return; }
+
+  const entry = {
+    id: editingSearchId || ("skey-" + Date.now().toString(36)),
+    provider: prov,
+    label,
+    description: document.getElementById("sDesc").value.trim(),
+    api_key: key,
+    enabled: true
+  };
+  if (editingSearchId) {
+    const idx = cfg.search_keys.findIndex(x => x.id === editingSearchId);
+    if (idx >= 0) {
+      entry.enabled = cfg.search_keys[idx].enabled;
+      cfg.search_keys[idx] = entry;
+    }
+  } else {
+    cfg.search_keys.push(entry);
+  }
+  await saveConfig(true);
+  resetSearchForm();
+  renderSearchKeys();
+  toast("Search key saved.");
+}
+
+function moveSearchKey(idx, delta) {
+  const n = idx + delta;
+  if (n < 0 || n >= cfg.search_keys.length) return;
+  const tmp = cfg.search_keys[idx];
+  cfg.search_keys[idx] = cfg.search_keys[n];
+  cfg.search_keys[n] = tmp;
+  renderSearchKeys();
+  saveConfig(true);
+}
+
+function toggleSearchKey(id) {
+  const s = cfg.search_keys.find(x => x.id === id);
+  if (!s) return;
+  s.enabled = (s.enabled === false);
+  renderSearchKeys();
+  saveConfig(true);
+}
+
+function deleteSearchKey(id) {
+  cfg.search_keys = cfg.search_keys.filter(x => x.id !== id);
+  renderSearchKeys();
+  saveConfig(true);
+}
+
+async function testSearchDraft() {
+  const entry = {
+    provider: document.getElementById("sProvider").value,
+    label: document.getElementById("sLabel").value.trim() || "draft",
+    api_key: document.getElementById("sApiKey").value.trim()
+  };
+  if (!entry.api_key) { toast("Enter an API key to test."); return; }
+  const box = document.getElementById("searchTestBox");
+  box.style.display = "block";
+  box.textContent = `Testing ${entry.provider}...`;
+  const res = await fetch("/api/test-search-key", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(entry)
+  }).then(r => r.json());
+  box.textContent = res.ok
+    ? `[OK HTTP ${res.status}] ${res.latency_ms}ms — ${res.detail}`
+    : `[FAILED HTTP ${res.status}] (${res.latency_ms}ms) ${res.error}`;
+}
+
+async function testSearchById(id) {
+  const s = cfg.search_keys.find(x => x.id === id);
+  if (!s) return;
+  toast(`Testing ${s.label}...`);
+  const res = await fetch("/api/test-search-key", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(s)
+  }).then(r => r.json());
+  toast(res.ok ? `OK (${res.latency_ms}ms)` : `Failed HTTP ${res.status}`);
+}
+
+/* ==================== SAVE & POLL ==================== */
+
+async function saveConfig(silent) {
+  cfg.routing_mode = document.getElementById("routingMode").value;
+  cfg.selected_tier_id = document.getElementById("selectedTierId").value;
+  cfg.fallback_from_pinned = document.getElementById("fallbackFromPinned").checked;
+  cfg.cooldown_rate_limit_sec = parseInt(document.getElementById("cdRate").value, 10) || 60;
+  cfg.cooldown_error_sec = parseInt(document.getElementById("cdErr").value, 10) || 25;
+  cfg.cooldown_auth_sec = parseInt(document.getElementById("cdAuth").value, 10) || 300;
+  cfg.request_timeout_sec = parseInt(document.getElementById("reqTimeout").value, 10) || 180;
+
+  const res = await fetch("/api/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(cfg)
+  }).then(r => r.json());
+
+  if (res.ok) {
+    if (res.config) cfg = res.config;
+    normalizeCfgArrays();
+    renderAll();
+    if (!silent) toast("Configuration saved.");
+  } else {
+    toast("Save failed: " + (res.error || "Unknown error"));
+  }
+}
+
+async function resetCooldowns() {
+  await fetch("/api/reset-cooldowns", { method: "POST" });
+  toast("Cooldowns cleared.");
+  pollStatus();
+}
+
+async function pollStatus() {
+  try {
+    const st = await fetch("/api/status").then(r => r.json());
+    statusData = st;
+    document.getElementById("statusDot").classList.remove("offline");
+    document.getElementById("navStats").textContent = `127.0.0.1:${st.port} · ${st.total_requests} req · ${st.total_failovers} failovers`;
+    document.getElementById("logMeta").textContent = st.last_active_tier_name ? `Last active: ${st.last_active_tier_name}` : "";
+
+    const evBox = document.getElementById("eventsBox");
+    if (st.events && st.events.length > 0) {
+      evBox.innerHTML = st.events.slice(0, 12).map(e => {
+        const tm = (e.ts || "").slice(11, 19);
+        return `<div class="log-line">[${tm}] <strong>${esc(e.kind)}</strong> ${e.tier_name ? `[${esc(e.tier_name)}] ` : ""}${esc(e.detail)}</div>`;
+      }).join("");
+    }
+    renderFlowDiagram();
+    renderWaterfallList();
+  } catch {
+    document.getElementById("statusDot").classList.add("offline");
+  }
+}
+
+init();
+</script>
+</body>
+</html>

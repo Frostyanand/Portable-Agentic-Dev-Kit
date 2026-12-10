@@ -35,7 +35,7 @@ Portable-Agentic-Dev-Kit/
 ├── agent/                             # Populated by SETUP.bat
 ├── runtime/                           # Populated by SETUP.bat
 ├── SETUP.bat / CHECK.bat / STOP.bat
-├── RUN_AGENT_LOCAL.bat / RUN_CHAT.bat
+├── RUN_AGENT_LOCAL.bat / RUN_AGENT_CLOUD.bat / CLOUD_CONFIG.bat / RUN_CHAT.bat
 ├── MCP_SERVER.bat / JARVIS_RUN_TASK.bat
 └── scripts/
 ```
