@@ -47,7 +47,10 @@ param (
     [string]$MemoryDirOverride = "",
     [string]$TempDirOverride = "",
     [string]$ResultMetaPath = "",
-    [string]$TaskId = ""
+    [string]$TaskId = "",
+    [string]$RouterEngine = "",
+    [switch]$Inline,
+    [switch]$SkipSessionPrompt
 )
 
 $ErrorActionPreference = "Stop"
@@ -715,6 +718,19 @@ Write-Host "($($CtxInfo.Reason))" -ForegroundColor DarkGray
 $ResolvedTargetDir = $DefaultWorkspaceDir
 $MemoryDir = ""
 if ($LaunchTarget -eq "Agent") {
+    . (Join-Path $ScriptDir "api-config.ps1")
+    $ApiCfg = Ensure-PortableApiConfig -KitRoot $ProjectRoot -AllowOfflineSkip -NonInteractive:([bool]$Prompt)
+    $ApiCfgPath = Get-PortableApiConfigPath -KitRoot $ProjectRoot
+    $env:PORTABLE_API_CONFIG_PATH = $ApiCfgPath
+    if ($ApiCfg.mode -eq "router") {
+        $rc = Resolve-RouterConnectionDetails -KitRoot $ProjectRoot -Cfg $ApiCfg -RequestedEngine $RouterEngine
+        $env:PORTABLE_CLOUD_ROUTER_URL = $rc.BuiltinUrl
+        $env:FREELLMAPI_URL = $rc.FreeLlmApiUrl
+        if ($rc.FreeLlmApiKey) { $env:FREELLMAPI_API_KEY = $rc.FreeLlmApiKey }
+        $env:PORTABLE_ROUTER_ENGINE = $rc.Engine
+    } elseif ($RouterEngine) {
+        $env:PORTABLE_ROUTER_ENGINE = $RouterEngine
+    }
     if ([string]::IsNullOrWhiteSpace($TargetDir) -and -not $Prompt) {
         if (-not (Test-Path $DefaultWorkspaceDir)) {
             New-Item -ItemType Directory -Path $DefaultWorkspaceDir -Force | Out-Null
@@ -741,7 +757,7 @@ if ($LaunchTarget -eq "Agent") {
         $ResolvedTargetDir = (Resolve-Path $DefaultWorkspaceDir).Path
     }
 
-    if (-not $ContinueSession -and -not $Prompt) {
+    if (-not $ContinueSession -and -not $Prompt -and -not $SkipSessionPrompt) {
         Write-Host "`nSession Mode:" -ForegroundColor White
         Write-Host "  [1] Start fresh session (still reads persistent PLAN/TASKS/NOTES)" -ForegroundColor Gray
         Write-Host "  [2] Continue last OpenCode conversation (-c)" -ForegroundColor Gray
@@ -1295,24 +1311,34 @@ if (-not $UseCore) {
         } else {
             $OcArgs = @("--standalone")
             if ($ContinueSession) { $OcArgs += "--continue" }
-            $OcProc = Start-Process -FilePath $OpenCodeExe `
-                -ArgumentList $OcArgs `
-                -WorkingDirectory $ResolvedTargetDir `
-                -PassThru
-            Write-Host "OpenCode launched in a separate terminal window (PID: $($OcProc.Id))." -ForegroundColor Green
-            Write-Host "Keep this Launcher window open as your Quick Reference; Ollama & Tool Proxy will stop automatically when you close OpenCode." -ForegroundColor DarkGray
-            $lastHb = [DateTime]::UtcNow
-            while (-not $OcProc.HasExited) {
-                Start-Sleep -Seconds 2
-                if ($UseCore -and $CoreLease -and $CoreLease.lease_id -and ([DateTime]::UtcNow - $lastHb).TotalSeconds -ge 60) {
-                    $lastHb = [DateTime]::UtcNow
-                    try {
-                        $hbBody = @{ lease_id = $CoreLease.lease_id; status = "active" } | ConvertTo-Json -Compress
-                        $null = Invoke-RestMethod -Uri "$CoreUrl/v1/runtime/heartbeat" -Method Post -ContentType "application/json" -Body $hbBody -TimeoutSec 3 -ErrorAction SilentlyContinue
-                    } catch {}
+            if ($Inline) {
+                Push-Location $ResolvedTargetDir
+                try {
+                    & $OpenCodeExe @OcArgs
+                    $OpenCodeExitCode = $LASTEXITCODE
+                } finally {
+                    Pop-Location
                 }
+            } else {
+                $OcProc = Start-Process -FilePath $OpenCodeExe `
+                    -ArgumentList $OcArgs `
+                    -WorkingDirectory $ResolvedTargetDir `
+                    -PassThru
+                Write-Host "OpenCode launched in a separate terminal window (PID: $($OcProc.Id))." -ForegroundColor Green
+                Write-Host "Keep this Launcher window open as your Quick Reference; Ollama & Tool Proxy will stop automatically when you close OpenCode." -ForegroundColor DarkGray
+                $lastHb = [DateTime]::UtcNow
+                while (-not $OcProc.HasExited) {
+                    Start-Sleep -Seconds 2
+                    if ($UseCore -and $CoreLease -and $CoreLease.lease_id -and ([DateTime]::UtcNow - $lastHb).TotalSeconds -ge 60) {
+                        $lastHb = [DateTime]::UtcNow
+                        try {
+                            $hbBody = @{ lease_id = $CoreLease.lease_id; status = "active" } | ConvertTo-Json -Compress
+                            $null = Invoke-RestMethod -Uri "$CoreUrl/v1/runtime/heartbeat" -Method Post -ContentType "application/json" -Body $hbBody -TimeoutSec 3 -ErrorAction SilentlyContinue
+                        } catch {}
+                    }
+                }
+                $OpenCodeExitCode = $OcProc.ExitCode
             }
-            $OpenCodeExitCode = $OcProc.ExitCode
         }
     }
 } catch {

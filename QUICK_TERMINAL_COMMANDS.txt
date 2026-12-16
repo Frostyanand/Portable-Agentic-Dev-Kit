@@ -1,0 +1,32 @@
+================================================================================
+  QUICK TERMINAL ONE-LINERS (VS CODE / ANTIGRAVITY / POWERSHELL / CMD)
+================================================================================
+Replace the script path if you move Portable_Agentic-dev-kit to another PC/drive.
+When prompted for Target folder:
+  - Type "." (dot) to use your current terminal directory
+  - Or paste any folder path (or press Enter for default workspace)
+
+--------------------------------------------------------------------------------
+1. POWERSHELL (VS Code / Antigravity / Windows Terminal)
+   Starts Qwen 3.5 9B in Agentic Mode directly inside your current terminal:
+--------------------------------------------------------------------------------
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Vault 1\Frosty Coder\Projects\Jarvis-Automation\modules\Portable_Agentic-dev-kit\scripts\launcher.ps1" -Mode LOCAL -LaunchTarget Agent -ModelTag "qwen3.5:9b" -Inline -SkipSessionPrompt
+
+--------------------------------------------------------------------------------
+2. CMD (Command Prompt)
+   Starts Qwen 3.5 9B in Agentic Mode directly inside your current CMD window:
+--------------------------------------------------------------------------------
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Vault 1\Frosty Coder\Projects\Jarvis-Automation\modules\Portable_Agentic-dev-kit\scripts\launcher.ps1" -Mode LOCAL -LaunchTarget Agent -ModelTag "qwen3.5:9b" -Inline -SkipSessionPrompt
+
+--------------------------------------------------------------------------------
+OPTIONAL VARIATIONS (PowerShell or CMD):
+--------------------------------------------------------------------------------
+* Auto-use your CURRENT terminal folder without even prompting for workspace:
+  powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Vault 1\Frosty Coder\Projects\Jarvis-Automation\modules\Portable_Agentic-dev-kit\scripts\launcher.ps1" -Mode LOCAL -LaunchTarget Agent -ModelTag "qwen3.5:9b" -TargetDir "." -Inline -SkipSessionPrompt
+
+* Continue previous OpenCode conversation (-ContinueSession):
+  powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Vault 1\Frosty Coder\Projects\Jarvis-Automation\modules\Portable_Agentic-dev-kit\scripts\launcher.ps1" -Mode LOCAL -LaunchTarget Agent -ModelTag "qwen3.5:9b" -Inline -ContinueSession
+
+* Use Qwen 3.5 9B Thinking Mode:
+  powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Vault 1\Frosty Coder\Projects\Jarvis-Automation\modules\Portable_Agentic-dev-kit\scripts\launcher.ps1" -Mode LOCAL -LaunchTarget Agent -ModelTag "qwen3.5:9b-think" -Inline -SkipSessionPrompt
+================================================================================

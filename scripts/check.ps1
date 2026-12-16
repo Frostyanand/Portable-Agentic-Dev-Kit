@@ -258,8 +258,6 @@ if (Test-Path $AgentBrowserExe) {
 $SqliteExe = Join-Path $ProjectRoot "agent\bin\sqlite3.exe"
 $QaEnvExe = Join-Path $ProjectRoot "agent\bin\qa-env.exe"
 $McpExe = Join-Path $ProjectRoot "agent\bin\portable-mcp.exe"
-$CloudRouterExe = Join-Path $ProjectRoot "agent\bin\cloud-router.exe"
-$CloudUiHtml = Join-Path $ProjectRoot "scripts\ui\cloud-config.html"
 if ((Test-Path $SqliteExe) -and (Test-Path $QaEnvExe) -and (Test-Path $McpExe)) {
     $sqVer = (& $SqliteExe --version 2>&1) -join " "
     LogMsg "  [PASS] QA + MCP Runtime ready (safe-shell, qa-env, qa-api, qa-db, portable-mcp + SQLite $sqVer)" "Green"
@@ -267,10 +265,16 @@ if ((Test-Path $SqliteExe) -and (Test-Path $QaEnvExe) -and (Test-Path $McpExe)) 
     LogMsg "  [WARN] QA/MCP binaries missing (sqlite3.exe / qa-env.exe / portable-mcp.exe). Run SETUP.bat to build." "DarkYellow"
 }
 
-if ((Test-Path $CloudRouterExe) -and (Test-Path $CloudUiHtml)) {
-    LogMsg "  [PASS] Cloud Waterfall Router & Config GUI ready (agent\bin\cloud-router.exe)" "Green"
+$ApiCfgFile = Join-Path $ProjectRoot "agent\config\api_config.json"
+if (Test-Path $ApiCfgFile) {
+    try {
+        $ac = Get-Content $ApiCfgFile -Raw | ConvertFrom-Json
+        LogMsg "  [PASS] Portable API Config: mode=$($ac.mode)" "Green"
+    } catch {
+        LogMsg "  [WARN] Portable API Config unreadable ($ApiCfgFile)" "DarkYellow"
+    }
 } else {
-    LogMsg "  [WARN] Cloud Waterfall Router missing (agent\bin\cloud-router.exe). Run SETUP.bat or RUN_AGENT_CLOUD.bat to build." "DarkYellow"
+    LogMsg "  [INFO] Portable API Config not yet initialized (run RUN_AGENT_CLOUD.bat or RUN_AGENT_LOCAL.bat to set up)." "Gray"
 }
 
 if (Test-Path $AgentsMd) {

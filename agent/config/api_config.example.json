@@ -1,0 +1,22 @@
+{
+  "mode": "unconfigured",
+  "router": {
+    "preference": "master",
+    "default_engine": "builtin",
+    "builtin_url": "http://127.0.0.1:11437",
+    "freellmapi_url": "http://127.0.0.1:3001",
+    "freellmapi_api_key": "",
+    "auto_start_module": true,
+    "module_rel_path": "../cloud-router"
+  },
+  "fixed_key": {
+    "provider": "openai",
+    "dialect": "openai",
+    "base_url": "https://api.openai.com/v1",
+    "api_key": "",
+    "model": "gpt-4.1",
+    "context_limit": 128000,
+    "output_limit": 16384
+  },
+  "offline_confirmed": false
+}

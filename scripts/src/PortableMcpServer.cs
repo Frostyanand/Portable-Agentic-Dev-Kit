@@ -841,20 +841,22 @@ namespace PortableMcp
                 ),
                 ToolDef(
                     "run_agent_task",
-                    "Delegate a bounded autonomous coding, testing, QA, or bug-fixing task to the local model via OpenCode inside a sandboxed workspace. In Jarvis mode, creates an isolated task workspace under workspaces/agentic-dev-kit/<task_id>/, requests a runtime lease from Jarvis Core, and returns a comprehensive structured execution report.",
+                    "Delegate a bounded autonomous coding, testing, QA, or bug-fixing task to OpenCode inside a sandboxed workspace. Supports local Core-leased Ollama models (backend='local'), Cloud Dual Router / Fixed API key (backend='cloud'), or automatic cloud-with-local-fallback selection (backend='auto'). Returns a structured execution report.",
                     MakeSchema(
                         new Dictionary<string, object>
                         {
                             { "goal", Prop("string", "Clear task instructions or /plan-task /qa /tdd-fullstack workflow goal.") },
                             { "task_id", Prop("string", "Optional task identifier (auto-generated if omitted). Used to isolate workspace/meta/tmp under workspaces/agentic-dev-kit/<task_id>/.") },
                             { "workspace", Prop("string", "Optional workspace directory. Omit or pass 'auto' in Jarvis mode to automatically provision workspaces/agentic-dev-kit/<task_id>/work/.") },
-                            { "model", Prop("string", "Model tag from list_models (default 'qwen3.5:9b'). Pass a base tag for fast mode or append '-think' (when supports_think=true) for deep reasoning; pass an uncensored tag when list_models marks uncensored=true.") },
-                            { "use_core", EnumProp("Runtime provider mode: 'auto' (default, uses Core if available), 'core', or 'standalone'.", "auto", "core", "standalone") },
-                            { "runtime_preference", EnumProp("Intelligent runtime allocation preference: 'auto' (default: gpu -> gpu_cpu_offload -> cpu_ram), 'gpu', 'gpu_cpu_offload', 'cpu_ram', or 'wait'.", "auto", "gpu", "gpu_cpu_offload", "cpu_ram", "wait") },
+                            { "backend", EnumProp("Execution backend: 'local' (default, local Ollama via Core/Standalone), 'cloud' (headless OpenCode via Dual Cloud Router or Fixed Key in api_config.json), or 'auto' (prefers cloud when configured/available, else local).", "local", "cloud", "auto") },
+                            { "router_engine", EnumProp("When backend uses cloud router mode: 'builtin' | 'freellmapi' | 'auto'.", "builtin", "freellmapi", "auto") },
+                            { "model", Prop("string", "For backend='local': model tag from list_models (default 'qwen3.5:9b'). For backend='cloud': optional route/tier/model (e.g. 'route/coding', 'freellmapi/auto:smart', tier ID, or omit for smart coding default).") },
+                            { "use_core", EnumProp("Runtime provider mode for local backend: 'auto' (default, uses Core if available), 'core', or 'standalone'.", "auto", "core", "standalone") },
+                            { "runtime_preference", EnumProp("Intelligent runtime allocation preference for local backend: 'auto' (default: gpu -> gpu_cpu_offload -> cpu_ram), 'gpu', 'gpu_cpu_offload', 'cpu_ram', or 'wait'.", "auto", "gpu", "gpu_cpu_offload", "cpu_ram", "wait") },
                             { "wait_timeout_sec", Prop("integer", "Seconds to wait for GPU if runtime_preference='wait' before falling back to cpu_ram (default 30).") },
                             { "context_files", ArrayProp("Optional external or workspace file paths for read-only context reference.") },
                             { "timeout_sec", Prop("integer", "Hard timeout in seconds (default 300, max 1800).") },
-                            { "keep_warm", Prop("boolean", "Keep leased model/proxy warm after completion (default false in Core mode to return VRAM to Master, true in standalone mode).") }
+                            { "keep_warm", Prop("boolean", "Keep leased local model/proxy warm after completion (default false in Core mode to return VRAM to Master, true in standalone mode).") }
                         },
                         new[] { "goal" }
                     )
@@ -917,7 +919,12 @@ namespace PortableMcp
                 )
             };
 
-            return new Dictionary<string, object> { { "tools", tools } };
+            var merged = new List<object>(tools);
+            foreach (var rt in FetchRouterMcpTools())
+            {
+                merged.Add(rt);
+            }
+            return new Dictionary<string, object> { { "tools", merged.ToArray() } };
         }
 
         private Dictionary<string, object> HandleToolsCall(Dictionary<string, object> p)
@@ -965,6 +972,8 @@ namespace PortableMcp
                     case "deep_web_research":
                         return ToolDeepWebResearch(args);
                     default:
+                        if (name.StartsWith("route_", StringComparison.OrdinalIgnoreCase))
+                            return ToolProxyCloudRoute(name, args);
                         return ToolResult(new Dictionary<string, object>
                         {
                             { "ok", false },
@@ -1506,6 +1515,11 @@ namespace PortableMcp
             string goal = JsonUtil.GetStr(args, "goal");
             if (string.IsNullOrWhiteSpace(goal)) throw new ArgumentException("goal is required");
             string model = JsonUtil.GetStr(args, "model", "qwen3.5:9b");
+            string backend = JsonUtil.GetStr(args, "backend", "local").Trim().ToLowerInvariant();
+            if (backend != "local" && backend != "cloud" && backend != "auto") backend = "local";
+            string routerEngine = JsonUtil.GetStr(args, "router_engine", "").Trim().ToLowerInvariant();
+            if (!string.IsNullOrEmpty(routerEngine) && routerEngine != "builtin" && routerEngine != "freellmapi" && routerEngine != "auto")
+                routerEngine = "";
             int timeoutSec = Math.Max(30, Math.Min(1800, JsonUtil.GetInt(args, "timeout_sec", 300)));
             string useCoreMode = JsonUtil.GetStr(args, "use_core", "auto").ToLowerInvariant();
             string runtimePref = JsonUtil.GetStr(args, "runtime_preference", "auto").ToLowerInvariant();
@@ -1513,6 +1527,29 @@ namespace PortableMcp
             bool willUseCore = useCoreMode == "core" || (useCoreMode == "auto" && _jarvisMode);
             bool keepWarm = JsonUtil.GetBool(args, "keep_warm", !willUseCore);
             var ctxFiles = JsonUtil.GetStrList(args, "context_files");
+
+            string resolvedBackend = backend;
+            if (resolvedBackend == "auto")
+            {
+                var apiCfg = LoadApiConfigDict();
+                string apiMode = apiCfg != null ? JsonUtil.GetStr(apiCfg, "mode", "unconfigured").ToLowerInvariant() : "unconfigured";
+                if (apiMode == "fixed_key")
+                {
+                    var fk = JsonUtil.GetDict(apiCfg, "fixed_key");
+                    bool fkOk = fk != null && !string.IsNullOrWhiteSpace(JsonUtil.GetStr(fk, "api_key")) && !string.IsNullOrWhiteSpace(JsonUtil.GetStr(fk, "model"));
+                    resolvedBackend = fkOk ? "cloud" : "local";
+                }
+                else if (apiMode == "router")
+                {
+                    bool hasExtRouter = !string.IsNullOrEmpty(ResolveExternalRouterModRoot(apiCfg));
+                    bool routerUp = hasExtRouter || !string.IsNullOrEmpty(DiscoverCloudRouterUrl(false));
+                    resolvedBackend = routerUp ? "cloud" : "local";
+                }
+                else
+                {
+                    resolvedBackend = "local";
+                }
+            }
 
             var fullPrompt = new StringBuilder();
             fullPrompt.AppendLine(goal.Trim());
@@ -1535,26 +1572,47 @@ namespace PortableMcp
             var before = SnapshotFiles(ws);
 
             string promptB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(fullPrompt.ToString()));
-            string launcher = ScriptPath("launcher.ps1");
-            string warmFlags = keepWarm ? " -ReuseWarmServices -KeepWarmOnExit" : "";
-            string providerArg = useCoreMode == "core" ? "Core" : (useCoreMode == "standalone" ? "Standalone" : "Auto");
-            string psCmd =
-                "& { $ErrorActionPreference='Continue'; " +
-                "$p=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + promptB64 + "')); " +
-                "& " + PsQuote(launcher) +
-                " -Mode LOCAL -LaunchTarget Agent" +
-                " -ModelTag " + PsQuote(model) +
-                " -TargetDir " + PsQuote(ws) +
-                " -RuntimeProvider " + PsQuote(providerArg) +
-                " -RuntimePreference " + PsQuote(runtimePref) +
-                " -WaitTimeoutSec " + waitTimeoutSec +
-                " -CoreUrl " + PsQuote(_coreUrl) +
-                " -MemoryDirOverride " + PsQuote(memDir) +
-                (string.IsNullOrEmpty(tmpDir) ? "" : " -TempDirOverride " + PsQuote(tmpDir)) +
-                " -ResultMetaPath " + PsQuote(launchMetaPath) +
-                " -TaskId " + PsQuote(taskId) +
-                warmFlags +
-                " -Prompt $p; exit $LASTEXITCODE }";
+            string psCmd;
+            if (resolvedBackend == "cloud")
+            {
+                string cloudLauncher = ScriptPath("cloud-launcher.ps1");
+                psCmd =
+                    "& { $ErrorActionPreference='Continue'; " +
+                    "$p=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + promptB64 + "')); " +
+                    "& " + PsQuote(cloudLauncher) +
+                    " -TargetDir " + PsQuote(ws) +
+                    (string.IsNullOrEmpty(routerEngine) ? "" : " -RouterEngine " + PsQuote(routerEngine)) +
+                    (!string.IsNullOrWhiteSpace(model) && !string.Equals(model, "qwen3.5:9b", StringComparison.OrdinalIgnoreCase) ? " -TierId " + PsQuote(model) : "") +
+                    " -MemoryDirOverride " + PsQuote(memDir) +
+                    (string.IsNullOrEmpty(tmpDir) ? "" : " -TempDirOverride " + PsQuote(tmpDir)) +
+                    " -ResultMetaPath " + PsQuote(launchMetaPath) +
+                    " -TaskId " + PsQuote(taskId) +
+                    " -KeepRouterOnExit" +
+                    " -Prompt $p; exit $LASTEXITCODE }";
+            }
+            else
+            {
+                string launcher = ScriptPath("launcher.ps1");
+                string warmFlags = keepWarm ? " -ReuseWarmServices -KeepWarmOnExit" : "";
+                string providerArg = useCoreMode == "core" ? "Core" : (useCoreMode == "standalone" ? "Standalone" : "Auto");
+                psCmd =
+                    "& { $ErrorActionPreference='Continue'; " +
+                    "$p=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + promptB64 + "')); " +
+                    "& " + PsQuote(launcher) +
+                    " -Mode LOCAL -LaunchTarget Agent" +
+                    " -ModelTag " + PsQuote(model) +
+                    " -TargetDir " + PsQuote(ws) +
+                    " -RuntimeProvider " + PsQuote(providerArg) +
+                    " -RuntimePreference " + PsQuote(runtimePref) +
+                    " -WaitTimeoutSec " + waitTimeoutSec +
+                    " -CoreUrl " + PsQuote(_coreUrl) +
+                    " -MemoryDirOverride " + PsQuote(memDir) +
+                    (string.IsNullOrEmpty(tmpDir) ? "" : " -TempDirOverride " + PsQuote(tmpDir)) +
+                    " -ResultMetaPath " + PsQuote(launchMetaPath) +
+                    " -TaskId " + PsQuote(taskId) +
+                    warmFlags +
+                    " -Prompt $p; exit $LASTEXITCODE }";
+            }
 
             var run = ProcUtil.RunCapture(
                 "powershell.exe",
@@ -1593,7 +1651,7 @@ namespace PortableMcp
             bool timedOut = JsonUtil.GetBool(run, "timed_out", false);
             bool ok = !timedOut && exitCode == 0;
 
-            if ((timedOut || !ok) && willUseCore)
+            if ((timedOut || !ok) && resolvedBackend == "local" && willUseCore)
             {
                 // Ensure Core lease and any orphaned tool proxy are released even on timeout/kill
                 TryHttpPost(_coreUrl + "/v1/runtime/release", "{\"module\":\"agentic-dev-kit\",\"unload\":true}", 5000);
@@ -1612,12 +1670,19 @@ namespace PortableMcp
                 { "notes_md", ReadTrimmedFile(Path.Combine(memDir, "NOTES.md"), 4000) }
             };
 
+            string reportedModel = (resolvedBackend == "cloud" && launchMeta != null && !string.IsNullOrWhiteSpace(JsonUtil.GetStr(launchMeta, "selected_model")))
+                ? JsonUtil.GetStr(launchMeta, "selected_model")
+                : model;
+            string defaultRuntimeMode = resolvedBackend == "cloud" ? "cloud-router" : (willUseCore ? "core-leased" : "standalone");
+
             var payload = new Dictionary<string, object>
             {
                 { "ok", ok },
                 { "task_id", taskId },
-                { "model", model },
-                { "runtime_mode", launchMeta != null ? JsonUtil.GetStr(launchMeta, "runtime_mode", willUseCore ? "core-leased" : "standalone") : (willUseCore ? "core-leased" : "standalone") },
+                { "backend", resolvedBackend },
+                { "router_engine", launchMeta != null && !string.IsNullOrWhiteSpace(JsonUtil.GetStr(launchMeta, "router_engine")) ? JsonUtil.GetStr(launchMeta, "router_engine") : routerEngine },
+                { "model", reportedModel },
+                { "runtime_mode", launchMeta != null ? JsonUtil.GetStr(launchMeta, "runtime_mode", defaultRuntimeMode) : defaultRuntimeMode },
                 { "execution_mode", launchMeta != null ? JsonUtil.GetStr(launchMeta, "execution_mode", "") : "" },
                 { "runtime_tier_reason", launchMeta != null ? JsonUtil.GetStr(launchMeta, "runtime_tier_reason", "") : "" },
                 { "error", launchMeta != null ? JsonUtil.GetStr(launchMeta, "error", "") : "" },
@@ -1732,13 +1797,57 @@ namespace PortableMcp
             }, !ok);
         }
 
+        private Dictionary<string, object> LoadApiConfigDict()
+        {
+            try
+            {
+                string envP = Environment.GetEnvironmentVariable("PORTABLE_API_CONFIG_PATH");
+                string p = !string.IsNullOrWhiteSpace(envP) ? envP : Path.Combine(_kitRoot, "agent", "config", "api_config.json");
+                if (File.Exists(p)) return JsonUtil.TryParseAny(File.ReadAllText(p, Encoding.UTF8)) as Dictionary<string, object>;
+            }
+            catch { }
+            return null;
+        }
+
+        private string ResolveExternalRouterModRoot(Dictionary<string, object> apiCfg)
+        {
+            try
+            {
+                var rDict = apiCfg != null ? JsonUtil.GetDict(apiCfg, "router") : null;
+                string rel = rDict != null ? JsonUtil.GetStr(rDict, "module_rel_path", "../cloud-router") : "../cloud-router";
+                if (!string.IsNullOrWhiteSpace(rel))
+                {
+                    string cand = Path.GetFullPath(Path.Combine(_kitRoot, rel));
+                    if (Directory.Exists(cand) && File.Exists(Path.Combine(cand, "bin", "cloud-router.exe"))) return cand;
+                }
+                string sib = Path.GetFullPath(Path.Combine(_kitRoot, "..", "cloud-router"));
+                if (Directory.Exists(sib) && File.Exists(Path.Combine(sib, "bin", "cloud-router.exe"))) return sib;
+            }
+            catch { }
+            return null;
+        }
+
         private List<Dictionary<string, string>> LoadOrderedSearchKeys()
         {
             var list = new List<Dictionary<string, string>>();
             try
             {
-                string cfgPath = Path.Combine(_kitRoot, "agent", "config", "cloud_tiers.json");
-                if (File.Exists(cfgPath))
+                var cfgCandidates = new List<string>
+                {
+                    Path.Combine(_kitRoot, "agent", "config", "cloud_tiers.json")
+                };
+                string extMod = ResolveExternalRouterModRoot(LoadApiConfigDict());
+                if (!string.IsNullOrEmpty(extMod))
+                    cfgCandidates.Insert(0, Path.Combine(extMod, "config", "cloud_tiers.json"));
+                else
+                    cfgCandidates.Add(Path.GetFullPath(Path.Combine(_kitRoot, "..", "cloud-router", "config", "cloud_tiers.json")));
+
+                string cfgPath = null;
+                foreach (string c in cfgCandidates)
+                {
+                    if (File.Exists(c)) { cfgPath = c; break; }
+                }
+                if (cfgPath != null)
                 {
                     var doc = JsonUtil.TryParseAny(File.ReadAllText(cfgPath, Encoding.UTF8)) as Dictionary<string, object>;
                     if (doc != null && doc.ContainsKey("search_keys"))
@@ -2298,6 +2407,326 @@ namespace PortableMcp
                 { "additional_links", allResults.Count > toFetch ? allResults.GetRange(toFetch, allResults.Count - toFetch) : new List<Dictionary<string, object>>() },
                 { "warnings", warnings }
             }, allResults.Count == 0);
+        }
+
+        private string DiscoverCloudRouterUrl(bool autoStart)
+        {
+            var apiCfg = LoadApiConfigDict();
+            string mode = apiCfg != null ? JsonUtil.GetStr(apiCfg, "mode", "").Trim().ToLowerInvariant() : "";
+            if (mode == "fixed_key") return null;
+
+            string envUrl = Environment.GetEnvironmentVariable("PORTABLE_CLOUD_ROUTER_URL");
+            if (!string.IsNullOrWhiteSpace(envUrl))
+            {
+                string u = envUrl.TrimEnd('/');
+                if (TryHttpGet(u + "/health", 800) != null) return u;
+            }
+
+            string extMod = ResolveExternalRouterModRoot(apiCfg);
+            if (!string.IsNullOrEmpty(extMod))
+            {
+                string extPortFile = Path.Combine(extMod, "logs", "cloud_router.port");
+                if (File.Exists(extPortFile))
+                {
+                    try
+                    {
+                        int p;
+                        if (int.TryParse(File.ReadAllText(extPortFile, Encoding.UTF8).Trim(), out p) && p > 0)
+                        {
+                            string u = "http://127.0.0.1:" + p;
+                            if (TryHttpGet(u + "/health", 800) != null) return u;
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            string portFile = Path.Combine(_kitRoot, "logs", "cloud_router.port");
+            if (File.Exists(portFile))
+            {
+                try
+                {
+                    int p;
+                    if (int.TryParse(File.ReadAllText(portFile, Encoding.UTF8).Trim(), out p) && p > 0)
+                    {
+                        string u = "http://127.0.0.1:" + p;
+                        if (TryHttpGet(u + "/health", 800) != null) return u;
+                    }
+                }
+                catch { }
+            }
+
+            for (int p = 11437; p <= 11442; p++)
+            {
+                if (p == 11440) continue;
+                string u = "http://127.0.0.1:" + p;
+                if (TryHttpGet(u + "/health", 450) != null) return u;
+            }
+
+            if (autoStart)
+            {
+                if (!string.IsNullOrWhiteSpace(_coreUrl))
+                {
+                    string ensureRaw = TryHttpPost(_coreUrl + "/v1/services/cloud-router/ensure", "{}", 15000);
+                    if (!string.IsNullOrWhiteSpace(ensureRaw))
+                    {
+                        var ed = JsonUtil.TryParseAny(ensureRaw) as Dictionary<string, object>;
+                        string ep = ed != null ? JsonUtil.GetStr(ed, "endpoint_url", "") : "";
+                        if (!string.IsNullOrWhiteSpace(ep) && TryHttpGet(ep.TrimEnd('/') + "/health", 800) != null) return ep.TrimEnd('/');
+                    }
+                }
+                string routerExe = !string.IsNullOrEmpty(extMod) ? Path.Combine(extMod, "bin", "cloud-router.exe") : Path.Combine(_kitRoot, "agent", "bin", "cloud-router.exe");
+                string workDir = !string.IsNullOrEmpty(extMod) ? extMod : _kitRoot;
+                if (File.Exists(routerExe))
+                {
+                    for (int p = 11437; p <= 11442; p++)
+                    {
+                        if (p == 11440) continue;
+                        try
+                        {
+                            var psi = new ProcessStartInfo
+                            {
+                                FileName = routerExe,
+                                Arguments = "--port " + p,
+                                UseShellExecute = false,
+                                CreateNoWindow = true,
+                                WorkingDirectory = workDir
+                            };
+                            Process.Start(psi);
+                            for (int attempt = 0; attempt < 20; attempt++)
+                            {
+                                Thread.Sleep(150);
+                                string u = "http://127.0.0.1:" + p;
+                                if (TryHttpGet(u + "/health", 400) != null) return u;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            return null;
+        }
+
+        private List<object> FetchRouterMcpTools()
+        {
+            var result = new List<object>();
+            string baseUrl = DiscoverCloudRouterUrl(false);
+            if (!string.IsNullOrEmpty(baseUrl))
+            {
+                string rpc = JsonUtil.Serialize(new Dictionary<string, object>
+                {
+                    { "jsonrpc", "2.0" },
+                    { "id", 1 },
+                    { "method", "tools/list" },
+                    { "params", new Dictionary<string, object>() }
+                });
+                string raw = TryHttpPost(baseUrl + "/mcp", rpc, 2000);
+                var doc = JsonUtil.TryParseAny(raw) as Dictionary<string, object>;
+                var resDict = doc != null ? JsonUtil.GetDict(doc, "result") : null;
+                if (resDict != null && resDict.ContainsKey("tools"))
+                {
+                    var arr = resDict["tools"] as object[];
+                    if (arr != null) { result.AddRange(arr); return result; }
+                    var al = resDict["tools"] as System.Collections.ArrayList;
+                    if (al != null) { foreach (var it in al) result.Add(it); return result; }
+                }
+            }
+
+            // Fallback static declarations when CloudRouterProxy isn't running yet (also picks up custom lists from cloud_tiers.json)
+            var chatSchema = MakeSchema(new Dictionary<string, object>
+            {
+                { "prompt", Prop("string", "User prompt text (alternative to messages).") },
+                { "system", Prop("string", "Optional system prompt.") },
+                { "messages", ArrayProp("OpenAI-style message objects (supports multimodal image_url, input_audio, file/document parts).") },
+                { "attachments", ArrayProp("Optional attachments [{type:'image'|'document'|'audio'|'video', data, mime_type, url, filename}].") },
+                { "complexity", Prop("string", "Optional task complexity: low | medium | high | xhigh.") },
+                { "preferred_model", Prop("string", "Optional preferred model ID or club name.") }
+            }, null);
+
+            result.Add(ToolDef("route_list_endpoints", "List all Cloud Router endpoints, slugs, supported modalities, latency stats, and health.", MakeSchema(new Dictionary<string, object>(), null)));
+            result.Add(ToolDef("route_chat", "Route conversational or multimodal requests through the Chat list.", chatSchema));
+            result.Add(ToolDef("route_coding", "Route coding/debugging requests through the Coding list.", chatSchema));
+            result.Add(ToolDef("route_embeddings", "Generate embedding vectors through the Embeddings list.", MakeSchema(new Dictionary<string, object>
+            {
+                { "input", Prop("string", "Input text or array to embed.") },
+                { "preferred_model", Prop("string", "Optional preferred embeddings model.") }
+            }, new[] { "input" })));
+            result.Add(ToolDef("route_rerank", "Rerank candidate documents against a search query through the Rerank list.", MakeSchema(new Dictionary<string, object>
+            {
+                { "query", Prop("string", "Search query to rank documents against.") },
+                { "documents", ArrayProp("List of candidate document strings.") },
+                { "top_n", Prop("integer", "Optional maximum results to return.") },
+                { "preferred_model", Prop("string", "Optional preferred rerank model.") }
+            }, new[] { "query", "documents" })));
+            result.Add(ToolDef("route_audio", "Route audio tasks (task='tts' speech synthesis or task='transcription' audio->text).", MakeSchema(new Dictionary<string, object>
+            {
+                { "task", Prop("string", "tts | transcription") },
+                { "input", Prop("string", "Text for speech synthesis (tts).") },
+                { "voice", Prop("string", "Voice name (tts).") },
+                { "output_path", Prop("string", "Optional file path to save generated TTS audio.") },
+                { "audio_base64", Prop("string", "Base64 audio bytes (transcription).") },
+                { "audio_path", Prop("string", "Local audio file path (transcription).") },
+                { "preferred_model", Prop("string", "Optional preferred model.") }
+            }, null)));
+            result.Add(ToolDef("route_video", "Route video generation requests through the Video list.", MakeSchema(new Dictionary<string, object>
+            {
+                { "prompt", Prop("string", "Video generation prompt.") },
+                { "preferred_model", Prop("string", "Optional preferred video model.") }
+            }, new[] { "prompt" })));
+            result.Add(ToolDef("route_fusion", "Fan out prompt to k (2-5, default 3) distinct top models in parallel and synthesize one answer.", MakeSchema(new Dictionary<string, object>
+            {
+                { "prompt", Prop("string", "Prompt to synthesize across models.") },
+                { "system", Prop("string", "Optional system prompt.") },
+                { "k", Prop("integer", "Panel size 2-5 (default 3).") },
+                { "endpoint", Prop("string", "Base list slug (default 'coding').") }
+            }, new[] { "prompt" })));
+            result.Add(ToolDef("route_invoke", "Invoke any built-in or custom routing list by slug.", MakeSchema(new Dictionary<string, object>
+            {
+                { "endpoint", Prop("string", "Target routing slug (e.g. roleplay-chatbot).") },
+                { "prompt", Prop("string", "User prompt text.") },
+                { "messages", ArrayProp("Optional OpenAI messages.") },
+                { "complexity", Prop("string", "Optional complexity: low | medium | high | xhigh.") },
+                { "preferred_model", Prop("string", "Optional preferred model.") }
+            }, new[] { "endpoint" })));
+
+            try
+            {
+                var cfgCandidates = new List<string>
+                {
+                    Path.Combine(_kitRoot, "agent", "config", "cloud_tiers.json")
+                };
+                string extMod = ResolveExternalRouterModRoot(LoadApiConfigDict());
+                if (!string.IsNullOrEmpty(extMod)) cfgCandidates.Insert(0, Path.Combine(extMod, "config", "cloud_tiers.json"));
+                string cfgFile = null;
+                foreach (string c in cfgCandidates) { if (File.Exists(c)) { cfgFile = c; break; } }
+                if (cfgFile != null)
+                {
+                    var cfgDoc = JsonUtil.TryParseAny(File.ReadAllText(cfgFile, Encoding.UTF8)) as Dictionary<string, object>;
+                    if (cfgDoc != null && cfgDoc.ContainsKey("routing_lists"))
+                    {
+                        var listsObj = cfgDoc["routing_lists"] as System.Collections.IEnumerable;
+                        if (listsObj != null)
+                        {
+                            foreach (var item in listsObj)
+                            {
+                                var ld = item as Dictionary<string, object>;
+                                if (ld == null || JsonUtil.GetBool(ld, "is_builtin", false)) continue;
+                                string sl = JsonUtil.GetStr(ld, "slug", "");
+                                string nm = JsonUtil.GetStr(ld, "name", sl);
+                                if (!string.IsNullOrWhiteSpace(sl))
+                                    result.Add(ToolDef("route_" + sl.Replace('-', '_'), "Custom routing list '" + nm + "' (slug: " + sl + ").", chatSchema));
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            return result;
+        }
+
+        private Dictionary<string, object> CallFixedKeyChat(Dictionary<string, object> fk, Dictionary<string, object> args)
+        {
+            string bUrl = JsonUtil.GetStr(fk, "base_url", "").Trim().TrimEnd('/');
+            string apiKey = JsonUtil.GetStr(fk, "api_key", "").Trim();
+            string model = JsonUtil.GetStr(fk, "model", "").Trim();
+            string dialect = JsonUtil.GetStr(fk, "dialect", "openai").Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(bUrl) || string.IsNullOrEmpty(apiKey) || string.IsNullOrEmpty(model))
+                return ToolResult(new Dictionary<string, object> { { "ok", false }, { "error", "Fixed API key in api_config.json is incomplete." } }, true);
+
+            object msgsObj;
+            if (args != null && args.ContainsKey("messages") && args["messages"] != null) msgsObj = args["messages"];
+            else
+            {
+                var ml = new List<object>();
+                string sys = JsonUtil.GetStr(args, "system", "");
+                if (!string.IsNullOrWhiteSpace(sys)) ml.Add(new Dictionary<string, object> { { "role", "system" }, { "content", sys } });
+                ml.Add(new Dictionary<string, object> { { "role", "user" }, { "content", JsonUtil.GetStr(args, "prompt", "") } });
+                msgsObj = ml.ToArray();
+            }
+
+            if (dialect != "openai")
+                return ToolResult(new Dictionary<string, object> { { "ok", false }, { "error", "Direct MCP route_* in fixed_key mode currently supports OpenAI-compatible endpoints (dialect='openai'); use OpenCode directly for anthropic/gemini." } }, true);
+
+            string endpoint = bUrl.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase) ? bUrl : (bUrl + "/chat/completions");
+            var body = JsonUtil.Serialize(new Dictionary<string, object> { { "model", model }, { "messages", msgsObj }, { "stream", false } });
+            var hdrs = new Dictionary<string, string> { { "Authorization", "Bearer " + apiKey } };
+            int st;
+            string raw = HttpDo("POST", endpoint, body, hdrs, 120000, out st);
+            return ToolResult(raw, st < 200 || st >= 300);
+        }
+
+        private Dictionary<string, object> ToolProxyCloudRoute(string toolName, Dictionary<string, object> args)
+        {
+            var apiCfg = LoadApiConfigDict();
+            string mode = apiCfg != null ? JsonUtil.GetStr(apiCfg, "mode", "").Trim().ToLowerInvariant() : "";
+            if (mode == "fixed_key")
+            {
+                var fk = JsonUtil.GetDict(apiCfg, "fixed_key");
+                if (toolName == "route_chat" || toolName == "route_coding" || toolName == "route_invoke")
+                    return CallFixedKeyChat(fk, args);
+                return ToolResult(new Dictionary<string, object> { { "ok", false }, { "error", "Tool '" + toolName + "' requires router mode (api_config.json mode='router')." } }, true);
+            }
+
+            // Respect requested router engine ('freellmapi' | 'builtin' | 'auto') via args -> PORTABLE_ROUTER_ENGINE -> api_config.json
+            var rDict = apiCfg != null ? JsonUtil.GetDict(apiCfg, "router") : null;
+            string reqRouter = JsonUtil.GetStr(args, "router", "").Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(reqRouter)) reqRouter = (Environment.GetEnvironmentVariable("PORTABLE_ROUTER_ENGINE") ?? "").Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(reqRouter) && rDict != null) reqRouter = JsonUtil.GetStr(rDict, "default_engine", "builtin").Trim().ToLowerInvariant();
+
+            string baseUrl = DiscoverCloudRouterUrl(true);
+            if (!string.IsNullOrEmpty(baseUrl) && (toolName == "route_chat" || toolName == "route_coding" || toolName == "route_invoke" || toolName == "route_fusion") &&
+                (reqRouter == "freellmapi" || reqRouter == "auto"))
+            {
+                string slug = toolName == "route_invoke" ? JsonUtil.GetStr(args, "endpoint", JsonUtil.GetStr(args, "slug", "chat")) : toolName.Substring(6).Replace('_', '-');
+                var sendArgs = new Dictionary<string, object>(args ?? new Dictionary<string, object>());
+                sendArgs.Remove("router");
+                var hdrs = new Dictionary<string, string> { { "X-Router-Engine", reqRouter } };
+                int st;
+                string rawHttp = HttpDo("POST", baseUrl + "/route/" + Uri.EscapeDataString(slug), JsonUtil.Serialize(sendArgs), hdrs, 185000, out st);
+                if (st >= 200 && st < 300) return ToolResult(rawHttp, false);
+            }
+
+            if (string.IsNullOrEmpty(baseUrl))
+            {
+                return ToolResult(new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "error", "Cloud Router proxy is not running and could not be started automatically. Start modules\\cloud-router\\START.bat or configure api_config.json." }
+                }, true);
+            }
+
+            string rpc = JsonUtil.Serialize(new Dictionary<string, object>
+            {
+                { "jsonrpc", "2.0" },
+                { "id", 1 },
+                { "method", "tools/call" },
+                { "params", new Dictionary<string, object>
+                    {
+                        { "name", toolName },
+                        { "arguments", args ?? new Dictionary<string, object>() }
+                    }
+                }
+            });
+
+            string raw = TryHttpPost(baseUrl + "/mcp", rpc, 185000);
+            if (string.IsNullOrEmpty(raw))
+            {
+                return ToolResult(new Dictionary<string, object>
+                {
+                    { "ok", false },
+                    { "error", "No response from Cloud Router HTTP MCP endpoint at " + baseUrl + "/mcp" }
+                }, true);
+            }
+            var doc = JsonUtil.TryParseAny(raw) as Dictionary<string, object>;
+            var res = doc != null ? JsonUtil.GetDict(doc, "result") : null;
+            if (res != null) return res;
+
+            return ToolResult(new Dictionary<string, object>
+            {
+                { "ok", false },
+                { "raw_response", raw }
+            }, true);
         }
 
         private static string PsQuote(string s)

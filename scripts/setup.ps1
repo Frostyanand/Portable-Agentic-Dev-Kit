@@ -218,14 +218,10 @@ if (Test-Path $McpSrc) {
     Write-Host "  [OK] Built MCP server: agent\bin\portable-mcp.exe." -ForegroundColor Green
 }
 
-$CloudRouterSrc = Join-Path $PSScriptRoot "src\CloudRouterProxy.cs"
-$CloudRouterExe = Join-Path $AgentBinDir "cloud-router.exe"
-if (Test-Path $CloudRouterSrc) {
-    & $cscExe /nologo /target:exe "/out:$CloudRouterExe" /r:System.Web.Extensions.dll $CloudRouterSrc
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $CloudRouterExe)) {
-        throw "Failed to compile CloudRouterProxy.cs (exit $LASTEXITCODE)"
-    }
-    Write-Host "  [OK] Built Cloud Waterfall Router: agent\bin\cloud-router.exe." -ForegroundColor Green
+$ApiExample = Join-Path $AgentRoot "config\api_config.example.json"
+$ApiJson = Join-Path $AgentRoot "config\api_config.json"
+if ((Test-Path $ApiExample) -and -not (Test-Path $ApiJson)) {
+    Copy-Item $ApiExample $ApiJson -Force
 }
 
 # 5. Initialize Default Portable Configs
@@ -286,6 +282,27 @@ if ($CoreSetupScript) {
         & $CoreSetupScript -SkipUvDownload
     } else {
         Write-Host "  [SKIP] Jarvis Core already built at $CoreExeTarget." -ForegroundColor DarkGreen
+    }
+}
+
+# 5c. Companion Dual-Engine Cloud Router (..\cloud-router) for standalone clones
+$SiblingRouterDir = Join-Path (Split-Path -Parent $ProjectRoot) "cloud-router"
+if (-not (Test-Path $SiblingRouterDir)) {
+    Write-Host "`n[5c/6] Companion Cloud Router not found at $SiblingRouterDir. Cloning Jarvis-Cloud-Router..." -ForegroundColor Yellow
+    $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+    if ($gitCmd) {
+        & git clone "https://github.com/Frostyanand/Jarvis-Cloud-Router.git" "$SiblingRouterDir" 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            & git clone "git@github-Frostyanand:Frostyanand/Jarvis-Cloud-Router.git" "$SiblingRouterDir" 2>$null
+        }
+    }
+}
+if (Test-Path (Join-Path $SiblingRouterDir "SETUP.bat")) {
+    if (-not (Test-Path (Join-Path $SiblingRouterDir "bin\cloud-router.exe")) -or $UpdateRuntimes) {
+        Write-Host "  Running Cloud Router setup ($SiblingRouterDir)..." -ForegroundColor Cyan
+        & cmd.exe /c "`"$(Join-Path $SiblingRouterDir 'SETUP.bat')`""
+    } else {
+        Write-Host "  [SKIP] Companion Cloud Router already built at $SiblingRouterDir." -ForegroundColor DarkGreen
     }
 }
 

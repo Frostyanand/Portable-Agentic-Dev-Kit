@@ -134,33 +134,8 @@ if ($ProxyConns) {
     }
 }
 
-# 4. Stop Cloud Waterfall Router if active (logs/cloud_router.pid or port 11437)
-$CloudRouterPidFile = Join-Path $LogsDir "cloud_router.pid"
-if (Test-Path $CloudRouterPidFile) {
-    $crPidRaw = (Get-Content -Path $CloudRouterPidFile -Raw).Trim()
-    if ($crPidRaw -match '^\d+$') {
-        $crPid = [int]$crPidRaw
-        $crProc = Get-Process -Id $crPid -ErrorAction SilentlyContinue
-        if ($crProc -and $crProc.ProcessName -eq "cloud-router") {
-            Stop-Process -Id $crPid -Force -ErrorAction SilentlyContinue
-            if (-not $Quiet) { Write-Host "Stopped Cloud Waterfall Router (PID: $crPid)." -ForegroundColor Green }
-        }
-    }
-    Remove-Item -Path $CloudRouterPidFile -Force -ErrorAction SilentlyContinue
-}
-$CrConns = Get-NetTCPConnection -LocalPort 11437 -State Listen -ErrorAction SilentlyContinue
-if ($CrConns) {
-    foreach ($cconn in $CrConns) {
-        $cProc = Get-Process -Id $cconn.OwningProcess -ErrorAction SilentlyContinue
-        if ($cProc -and $cProc.ProcessName -eq "cloud-router") {
-            Stop-Process -Id $cProc.Id -Force -ErrorAction SilentlyContinue
-            if (-not $Quiet) { Write-Host "Stopped lingering Cloud Router on port 11437 (PID: $($cProc.Id))." -ForegroundColor Green }
-        }
-    }
-}
-
-# 5. Stop any orphaned llama-server / opencode / agent-browser / cloud-router binaries belonging to this portable root
-Get-Process -Name "llama-server","opencode","agent-browser","cloud-router" -ErrorAction SilentlyContinue | Where-Object {
+# 4. Stop any orphaned llama-server / opencode / agent-browser binaries belonging to this portable root
+Get-Process -Name "llama-server","opencode","agent-browser" -ErrorAction SilentlyContinue | Where-Object {
     $_.Path -and ($_.Path -like "*$ProjectRoot*")
 } | Stop-Process -Force -ErrorAction SilentlyContinue
 
@@ -178,6 +153,16 @@ if (Test-Path $MemRoot) {
         } catch {}
     }
 }
+
+# 6. Release any active Jarvis Core runtime leases owned by agentic-dev-kit (unloads GPU VRAM)
+$CoreUrl = if ($env:JARVIS_CORE_URL) { $env:JARVIS_CORE_URL.TrimEnd('/') } else { "http://127.0.0.1:11440" }
+try {
+    $relBody = '{"module":"agentic-dev-kit","unload":true}'
+    $relResp = Invoke-RestMethod -Uri "$CoreUrl/v1/runtime/release" -Method Post -ContentType "application/json" -Body $relBody -TimeoutSec 5 -ErrorAction Stop
+    if ($relResp -and $relResp.released -and $relResp.released.Count -gt 0) {
+        if (-not $Quiet) { Write-Host "Released $($relResp.released.Count) Jarvis Core lease(s) and unloaded VRAM." -ForegroundColor Green }
+    }
+} catch {}
 
 if (-not $Quiet) {
     Write-Host "========================================`n" -ForegroundColor Cyan

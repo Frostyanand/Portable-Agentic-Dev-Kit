@@ -1,0 +1,1 @@
+powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Vault 1\Frosty Coder\Projects\Jarvis-Automation\modules\Portable_Agentic-dev-kit\scripts\launcher.ps1" -Mode LOCAL -LaunchTarget Agent -ModelTag "qwen3.5:9b" -Inline -SkipSessionPrompt
