@@ -841,14 +841,15 @@ namespace PortableMcp
                 ),
                 ToolDef(
                     "run_agent_task",
-                    "Delegate a bounded autonomous coding, testing, QA, or bug-fixing task to OpenCode inside a sandboxed workspace. Supports local Core-leased Ollama models (backend='local'), Cloud Dual Router / Fixed API key (backend='cloud'), or automatic cloud-with-local-fallback selection (backend='auto'). Returns a structured execution report.",
+                    "Delegate a bounded autonomous coding, testing, QA, or bug-fixing task via OpenCode or isolated Claude Code inside a sandboxed workspace. Supports local Core-leased Ollama models (backend='local', opencode), Cloud Dual Router / Fixed API key (backend='cloud', harness='opencode'|'claude_code'|'auto'), or automatic selection (backend='auto'). Returns a structured execution report.",
                     MakeSchema(
                         new Dictionary<string, object>
                         {
                             { "goal", Prop("string", "Clear task instructions or /plan-task /qa /tdd-fullstack workflow goal.") },
                             { "task_id", Prop("string", "Optional task identifier (auto-generated if omitted). Used to isolate workspace/meta/tmp under workspaces/agentic-dev-kit/<task_id>/.") },
                             { "workspace", Prop("string", "Optional workspace directory. Omit or pass 'auto' in Jarvis mode to automatically provision workspaces/agentic-dev-kit/<task_id>/work/.") },
-                            { "backend", EnumProp("Execution backend: 'local' (default, local Ollama via Core/Standalone), 'cloud' (headless OpenCode via Dual Cloud Router or Fixed Key in api_config.json), or 'auto' (prefers cloud when configured/available, else local).", "local", "cloud", "auto") },
+                            { "backend", EnumProp("Execution backend: 'local' (default, local Ollama via Core/Standalone), 'cloud' (headless via Dual Cloud Router or Fixed Key in api_config.json), or 'auto' (prefers cloud when configured/available, else local).", "local", "cloud", "auto") },
+                            { "harness", EnumProp("Coding harness for cloud tasks: 'opencode' (default), 'claude_code' (isolated Anthropic Messages harness), or 'auto' (prefers claude_code when installed in cloud mode). Local 6GB VRAM tasks stay on 'opencode'.", "opencode", "claude_code", "auto") },
                             { "router_engine", EnumProp("When backend uses cloud router mode: 'builtin' | 'freellmapi' | 'auto'.", "builtin", "freellmapi", "auto") },
                             { "model", Prop("string", "For backend='local': model tag from list_models (default 'qwen3.5:9b'). For backend='cloud': optional route/tier/model (e.g. 'route/coding', 'freellmapi/auto:smart', tier ID, or omit for smart coding default).") },
                             { "use_core", EnumProp("Runtime provider mode for local backend: 'auto' (default, uses Core if available), 'core', or 'standalone'.", "auto", "core", "standalone") },
@@ -880,7 +881,7 @@ namespace PortableMcp
                 ),
                 ToolDef(
                     "web_search",
-                    "Search the live web using configured search APIs (Tavily, Exa, Brave, Serper) with automatic zero-key DuckDuckGo/Bing fallback.",
+                    "Search the live web through the Jarvis research-engine module (multi-engine metasearch with key pools; woken via Core). Falls back to a built-in zero-key DuckDuckGo/Bing search when research-engine is unavailable.",
                     MakeSchema(
                         new Dictionary<string, object>
                         {
@@ -905,7 +906,7 @@ namespace PortableMcp
                 ),
                 ToolDef(
                     "deep_web_research",
-                    "Perform multi-query deep web research: searches across topic/queries, deduplicates top URLs, fetches pages concurrently, and returns structured findings.",
+                    "Deep web research via the Jarvis research-engine module: plans sub-questions, researches them in parallel across many sites, and returns a cited report with verified citations (can take several minutes). Falls back to a simple built-in multi-query search + fetch when research-engine is unavailable.",
                     MakeSchema(
                         new Dictionary<string, object>
                         {
@@ -1517,6 +1518,8 @@ namespace PortableMcp
             string model = JsonUtil.GetStr(args, "model", "qwen3.5:9b");
             string backend = JsonUtil.GetStr(args, "backend", "local").Trim().ToLowerInvariant();
             if (backend != "local" && backend != "cloud" && backend != "auto") backend = "local";
+            string harness = JsonUtil.GetStr(args, "harness", "opencode").Trim().ToLowerInvariant();
+            if (harness != "opencode" && harness != "claude_code" && harness != "auto") harness = "opencode";
             string routerEngine = JsonUtil.GetStr(args, "router_engine", "").Trim().ToLowerInvariant();
             if (!string.IsNullOrEmpty(routerEngine) && routerEngine != "builtin" && routerEngine != "freellmapi" && routerEngine != "auto")
                 routerEngine = "";
@@ -1581,6 +1584,7 @@ namespace PortableMcp
                     "$p=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + promptB64 + "')); " +
                     "& " + PsQuote(cloudLauncher) +
                     " -TargetDir " + PsQuote(ws) +
+                    " -Harness " + PsQuote(harness) +
                     (string.IsNullOrEmpty(routerEngine) ? "" : " -RouterEngine " + PsQuote(routerEngine)) +
                     (!string.IsNullOrWhiteSpace(model) && !string.Equals(model, "qwen3.5:9b", StringComparison.OrdinalIgnoreCase) ? " -TierId " + PsQuote(model) : "") +
                     " -MemoryDirOverride " + PsQuote(memDir) +
@@ -1680,6 +1684,7 @@ namespace PortableMcp
                 { "ok", ok },
                 { "task_id", taskId },
                 { "backend", resolvedBackend },
+                { "harness", launchMeta != null && !string.IsNullOrWhiteSpace(JsonUtil.GetStr(launchMeta, "harness")) ? JsonUtil.GetStr(launchMeta, "harness") : (resolvedBackend == "local" ? "opencode" : harness) },
                 { "router_engine", launchMeta != null && !string.IsNullOrWhiteSpace(JsonUtil.GetStr(launchMeta, "router_engine")) ? JsonUtil.GetStr(launchMeta, "router_engine") : routerEngine },
                 { "model", reportedModel },
                 { "runtime_mode", launchMeta != null ? JsonUtil.GetStr(launchMeta, "runtime_mode", defaultRuntimeMode) : defaultRuntimeMode },
@@ -2298,11 +2303,63 @@ namespace PortableMcp
             };
         }
 
+        private Dictionary<string, object> DeepResearchViaEngine(string topic, List<string> queries, int maxPages)
+        {
+            string question = topic;
+            if (queries != null && queries.Count > 0) question += " (consider: " + string.Join("; ", queries.ToArray()) + ")";
+            var body = new Dictionary<string, object> { { "question", question }, { "depth", "auto" } };
+            if (maxPages > 0) body["max_pages"] = Math.Min(300, maxPages);
+            var start = ResearchEngineCall("POST", "/v1/research", body, 90000);
+            string jobId = start == null ? "" : JsonUtil.GetStr(start, "job_id");
+            if (string.IsNullOrEmpty(jobId)) return null;
+            var deadline = DateTime.UtcNow.AddMinutes(25);
+            while (DateTime.UtcNow < deadline)
+            {
+                System.Threading.Thread.Sleep(5000);
+                var st = ResearchEngineCall("GET", "/v1/jobs/" + jobId + "?events=0", null, 30000);
+                if (st == null) continue;
+                string state = JsonUtil.GetStr(st, "state");
+                if (state == "done")
+                {
+                    var r = JsonUtil.GetDict(st, "result") ?? new Dictionary<string, object>();
+                    return new Dictionary<string, object> { { "ok", true }, { "provider", "research-engine" }, { "job_id", jobId }, { "topic", topic }, { "report", JsonUtil.GetStr(r, "answer") }, { "sources", r.ContainsKey("sources") ? r["sources"] : new object[0] }, { "citation_report", r.ContainsKey("citation_report") ? r["citation_report"] : null }, { "result_id", JsonUtil.GetStr(r, "result_id") } };
+                }
+                if (state == "error" || state == "cancelled") return new Dictionary<string, object> { { "ok", false }, { "provider", "research-engine" }, { "job_id", jobId }, { "error", JsonUtil.GetStr(st, "error", state) } };
+            }
+            return new Dictionary<string, object> { { "ok", false }, { "provider", "research-engine" }, { "job_id", jobId }, { "error", "still running after 25 min; poll GET /modules/research-engine/v1/jobs/" + jobId } };
+        }
+
+        // ---- research-engine delegation (decoupled web search / deep research; see modules/research-engine) ----
+        private Dictionary<string, object> ResearchEngineCall(string method, string subPath, Dictionary<string, object> body, int timeoutMs)
+        {
+            string url = _coreUrl + "/modules/research-engine" + subPath;
+            string raw = method == "GET" ? TryHttpGet(url, timeoutMs) : TryHttpPost(url, JsonUtil.Serialize(body ?? new Dictionary<string, object>()), timeoutMs);
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            var d = JsonUtil.ParseObject(raw);
+            if (d == null || d.ContainsKey("error") && !d.ContainsKey("hits") && !d.ContainsKey("job_id") && !d.ContainsKey("state")) return null;
+            return d;
+        }
+
         private Dictionary<string, object> ToolWebSearch(Dictionary<string, object> args)
         {
             string query = JsonUtil.GetStr(args, "query");
             if (string.IsNullOrWhiteSpace(query)) throw new ArgumentException("query is required");
             int maxResults = Math.Min(15, Math.Max(1, JsonUtil.GetInt(args, "max_results", 8)));
+            var re = ResearchEngineCall("POST", "/v1/search", new Dictionary<string, object> { { "query", query }, { "max_results", maxResults } }, 90000);
+            var reHits = re != null && re.ContainsKey("hits") ? re["hits"] as object[] : null;
+            if (reHits == null && re != null && re.ContainsKey("hits") && re["hits"] is System.Collections.ArrayList) reHits = ((System.Collections.ArrayList)re["hits"]).ToArray();
+            if (reHits != null && reHits.Length > 0)
+            {
+                var mapped = new List<object>();
+                foreach (var o in reHits)
+                {
+                    var h = o as Dictionary<string, object>;
+                    if (h == null) continue;
+                    mapped.Add(new Dictionary<string, object> { { "title", JsonUtil.GetStr(h, "title") }, { "url", JsonUtil.GetStr(h, "url") }, { "snippet", JsonUtil.GetStr(h, "snippet") }, { "published", JsonUtil.GetStr(h, "published") } });
+                    if (mapped.Count >= maxResults) break;
+                }
+                return ToolResult(new Dictionary<string, object> { { "ok", true }, { "provider", "research-engine" }, { "query", query }, { "count", mapped.Count }, { "results", mapped.ToArray() }, { "warnings", new string[0] } }, false);
+            }
             string provider;
             List<string> warnings;
             var results = ExecuteSearchWaterfall(query, maxResults, out provider, out warnings);
@@ -2331,6 +2388,8 @@ namespace PortableMcp
         {
             string topic = JsonUtil.GetStr(args, "topic");
             if (string.IsNullOrWhiteSpace(topic)) throw new ArgumentException("topic is required");
+            var reDeep = DeepResearchViaEngine(topic, JsonUtil.GetStrList(args, "queries"), JsonUtil.GetInt(args, "max_pages", 0));
+            if (reDeep != null) return ToolResult(reDeep, false);
             var queries = JsonUtil.GetStrList(args, "queries");
             if (queries.Count == 0) queries.Add(topic);
             if (queries.Count > 4) queries = queries.GetRange(0, 4);
