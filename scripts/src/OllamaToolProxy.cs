@@ -68,6 +68,7 @@ namespace PortableOllama
             return 0;
         }
 
+        internal static void LogPublic(string msg) { Log(msg); }
         private static void Log(string msg)
         {
             if (string.IsNullOrEmpty(_logPath)) return;
@@ -415,6 +416,9 @@ namespace PortableOllama
                         reqJson["frequency_penalty"] = 0.05;
                 }
             }
+
+            // Memory fabric: record the conversation so far (never blocks, never throws; off when no token is found)
+            if (!isUtilityPrompt) MemFab.Observe(reqJson);
 
             // Normalize assistant tool_calls history, strip stale reasoning fields & enforce context budget
             if (reqJson.ContainsKey("messages") && reqJson["messages"] is object[])
@@ -1316,6 +1320,314 @@ namespace PortableOllama
         {
             if (s == null) return "";
             return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n");
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------------------
+    // Memory-fabric logging (optional). Every chat request already carries the whole conversation, so the assistant turn
+    // and tool calls/results of the previous step are read from the history of the next request: nothing on the response
+    // path is touched. Events are posted by one background thread; a failure only drops events (the proxy never waits).
+    // Enabled when a client token for "Portable_Agentic-dev-kit" is found (MEMFAB_TOKEN, MEMFAB_TOKEN_FILE, or
+    // <fabric>\workspaces\memory-fabric\clients\Portable_Agentic-dev-kit.token above the proxy). Disabled: MEMFAB_OFF=1.
+    // ------------------------------------------------------------------------------------------------------------
+    internal static class MemFab
+    {
+        private class Sess
+        {
+            public string Key;
+            public string Namespace;
+            public string StreamId;
+            public int Logged;
+            public int Segment;
+            public DateTime LastSeen;
+            public Dictionary<string, string> ToolNames = new Dictionary<string, string>();
+        }
+
+        private static readonly object _gate = new object();
+        private static bool _inited, _enabled;
+        private static string _base = "http://127.0.0.1:11442";
+        private static string _token;
+        private static readonly Dictionary<string, Sess> _sessions = new Dictionary<string, Sess>();
+        private static readonly Queue<KeyValuePair<Sess, List<object>>> _queue = new Queue<KeyValuePair<Sess, List<object>>>();
+        private static Thread _worker;
+        private const int MaxQueue = 400;
+        private const int MaxContent = 60000;
+        private const double IdleCloseSec = 600;
+
+        private static readonly Dictionary<string, string> Canon = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            { "bash", "shell" }, { "powershell", "shell" }, { "shell", "shell" }, { "edit", "edit" }, { "multiedit", "edit" },
+            { "write", "write" }, { "read", "read" }, { "glob", "glob" }, { "grep", "grep" }
+        };
+
+        private static void Init()
+        {
+            _inited = true;
+            try
+            {
+                if (Environment.GetEnvironmentVariable("MEMFAB_OFF") == "1") return;
+                string url = Environment.GetEnvironmentVariable("MEMFAB_URL");
+                if (!string.IsNullOrEmpty(url)) _base = url.TrimEnd('/');
+                string tok = Environment.GetEnvironmentVariable("MEMFAB_TOKEN");
+                if (string.IsNullOrEmpty(tok))
+                {
+                    string file = Environment.GetEnvironmentVariable("MEMFAB_TOKEN_FILE");
+                    if (string.IsNullOrEmpty(file))
+                    {
+                        string dir = AppDomain.CurrentDomain.BaseDirectory;
+                        for (int i = 0; i < 8 && !string.IsNullOrEmpty(dir); i++)
+                        {
+                            string cand = Path.Combine(dir, "workspaces", "memory-fabric", "clients", "Portable_Agentic-dev-kit.token");
+                            if (File.Exists(cand)) { file = cand; break; }
+                            dir = Path.GetDirectoryName(dir.TrimEnd('\\', '/'));
+                        }
+                    }
+                    if (!string.IsNullOrEmpty(file) && File.Exists(file)) tok = File.ReadAllText(file).Trim();
+                }
+                if (string.IsNullOrEmpty(tok)) return;
+                _token = tok;
+                _enabled = true;
+                _worker = new Thread(Run) { IsBackground = true, Name = "memfab-log" };
+                _worker.Start();
+                Program.LogPublic("memory-fabric logging on -> " + _base);
+            }
+            catch { _enabled = false; }
+        }
+
+        public static void Observe(Dictionary<string, object> reqJson)
+        {
+            try
+            {
+                lock (_gate) { if (!_inited) Init(); }
+                if (!_enabled) return;
+                var msgs = reqJson.ContainsKey("messages") ? reqJson["messages"] as object[] : null;
+                if (msgs == null || msgs.Length == 0) return;
+
+                var convo = new List<Dictionary<string, object>>();
+                string system = "";
+                foreach (var m in msgs)
+                {
+                    var d = m as Dictionary<string, object>;
+                    if (d == null || !d.ContainsKey("role")) continue;
+                    string role = Convert.ToString(d["role"]);
+                    if (role == "system" || role == "developer") { if (system.Length == 0) system = TextOf(d); continue; }
+                    convo.Add(d);
+                }
+                string firstUser = "";
+                foreach (var d in convo) { if (Convert.ToString(d["role"]) == "user") { firstUser = TextOf(d); break; } }
+                if (firstUser.Length == 0) return;
+
+                string project = ProjectOf(system);
+                string key = Sha1(project + "|" + (firstUser.Length > 500 ? firstUser.Substring(0, 500) : firstUser));
+                var events = new List<object>();
+                Sess s;
+                lock (_gate)
+                {
+                    if (!_sessions.TryGetValue(key, out s))
+                    {
+                        s = new Sess { Key = key, Namespace = "dev/" + Slug(project) };
+                        _sessions[key] = s;
+                    }
+                    s.LastSeen = DateTime.UtcNow;
+                    if (convo.Count < s.Logged) { s.Segment++; s.Logged = 0; }   // history was compacted: a new segment
+                    for (int i = s.Logged; i < convo.Count; i++) AddEvents(s, convo[i], i, events);
+                    s.Logged = convo.Count;
+                    if (events.Count == 0) return;
+                    while (_queue.Count >= MaxQueue) _queue.Dequeue();
+                    _queue.Enqueue(new KeyValuePair<Sess, List<object>>(s, events));
+                    Monitor.PulseAll(_gate);
+                }
+            }
+            catch { }
+        }
+
+        private static void AddEvents(Sess s, Dictionary<string, object> d, int idx, List<object> events)
+        {
+            string role = Convert.ToString(d["role"]);
+            string idem = s.Key.Substring(0, 12) + ":" + s.Segment + ":" + idx;
+            if (role == "user")
+            {
+                events.Add(Ev("user", "message", Cut(TextOf(d)), idem, null));
+            }
+            else if (role == "assistant")
+            {
+                string text = TextOf(d);
+                if (text.Length > 0) events.Add(Ev("assistant", "message", Cut(text), idem + "a", null));
+                var calls = d.ContainsKey("tool_calls") ? d["tool_calls"] as object[] : null;
+                if (calls != null)
+                {
+                    for (int c = 0; c < calls.Length; c++)
+                    {
+                        var cd = calls[c] as Dictionary<string, object>;
+                        if (cd == null) continue;
+                        var fn = cd.ContainsKey("function") ? cd["function"] as Dictionary<string, object> : null;
+                        string name = fn != null && fn.ContainsKey("name") ? Convert.ToString(fn["name"]) : "tool";
+                        string canon; if (!Canon.TryGetValue(name, out canon)) canon = name;
+                        string id = cd.ContainsKey("id") ? Convert.ToString(cd["id"]) : (idem + "c" + c);
+                        object args = new Dictionary<string, object>();
+                        if (fn != null && fn.ContainsKey("arguments"))
+                        {
+                            var a = fn["arguments"];
+                            var str = a as string;
+                            if (str != null)
+                            {
+                                try { args = new JavaScriptSerializer().DeserializeObject(str) ?? args; }
+                                catch { args = new Dictionary<string, object> { { "input", str } }; }
+                            }
+                            else if (a != null) args = a;
+                        }
+                        var argDict = args as Dictionary<string, object>;
+                        if (argDict == null) argDict = new Dictionary<string, object> { { "input", Convert.ToString(args) } };
+                        s.ToolNames[id] = canon;
+                        var meta = new Dictionary<string, object> { { "tool_name", canon }, { "args", argDict }, { "tool_call_id", id } };
+                        var paths = new List<object>();
+                        foreach (var k in new[] { "path", "filePath", "file_path", "file" })
+                            if (argDict.ContainsKey(k) && argDict[k] is string) paths.Add(argDict[k]);
+                        if (paths.Count > 0) meta["paths"] = paths;
+                        events.Add(Ev("tool_call", "tool_call", "", idem + "c" + c, meta));
+                    }
+                }
+            }
+            else if (role == "tool")
+            {
+                string id = d.ContainsKey("tool_call_id") ? Convert.ToString(d["tool_call_id"]) : "";
+                string name; if (id.Length == 0 || !s.ToolNames.TryGetValue(id, out name)) name = d.ContainsKey("name") ? Convert.ToString(d["name"]) : "tool";
+                var meta = new Dictionary<string, object> { { "tool_name", name }, { "tool_call_id", id } };
+                events.Add(Ev("tool_result", "tool_result", Cut(TextOf(d)), idem, meta));
+            }
+        }
+
+        private static Dictionary<string, object> Ev(string role, string kind, string content, string idem, Dictionary<string, object> meta)
+        {
+            var e = new Dictionary<string, object> { { "role", role }, { "kind", kind }, { "content", content }, { "idem_key", idem } };
+            if (meta != null) e["meta"] = meta;
+            return e;
+        }
+
+        private static string TextOf(Dictionary<string, object> d)
+        {
+            if (!d.ContainsKey("content") || d["content"] == null) return "";
+            var str = d["content"] as string;
+            if (str != null) return str;
+            var parts = d["content"] as object[];
+            if (parts == null) return Convert.ToString(d["content"]);
+            var sb = new StringBuilder();
+            foreach (var p in parts)
+            {
+                var pd = p as Dictionary<string, object>;
+                if (pd != null && pd.ContainsKey("text")) sb.Append(Convert.ToString(pd["text"]));
+            }
+            return sb.ToString();
+        }
+
+        private static string Cut(string t) { return t != null && t.Length > MaxContent ? t.Substring(0, MaxContent) : (t ?? ""); }
+
+        private static string ProjectOf(string system)
+        {
+            string env = Environment.GetEnvironmentVariable("MEMFAB_PROJECT");
+            if (!string.IsNullOrEmpty(env)) return env;
+            var m = Regex.Match(system ?? "", @"(?:working directory|workspace|cwd)[^\r\n:]*:\s*([^\r\n]+)", RegexOptions.IgnoreCase);
+            if (m.Success)
+            {
+                string p = m.Groups[1].Value.Trim().TrimEnd('\\', '/', '.', '`', '"', '\'');
+                string leaf = Path.GetFileName(p);
+                if (!string.IsNullOrEmpty(leaf)) return leaf;
+            }
+            return "opencode";
+        }
+
+        private static string Slug(string s)
+        {
+            string t = Regex.Replace((s ?? "").ToLowerInvariant(), "[^a-z0-9]+", "-").Trim('-');
+            if (t.Length == 0) t = "opencode";
+            return t.Length > 40 ? t.Substring(0, 40) : t;
+        }
+
+        private static string Sha1(string s)
+        {
+            using (var h = System.Security.Cryptography.SHA1.Create())
+            {
+                var b = h.ComputeHash(Encoding.UTF8.GetBytes(s));
+                var sb = new StringBuilder();
+                foreach (var x in b) sb.Append(x.ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
+        private static void Run()
+        {
+            var ser = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
+            DateTime lastSweep = DateTime.UtcNow;
+            while (true)
+            {
+                KeyValuePair<Sess, List<object>> job = default(KeyValuePair<Sess, List<object>>);
+                bool have = false;
+                lock (_gate)
+                {
+                    if (_queue.Count == 0) Monitor.Wait(_gate, 15000);
+                    if (_queue.Count > 0) { job = _queue.Dequeue(); have = true; }
+                }
+                try
+                {
+                    if (have)
+                    {
+                        Sess s = job.Key;
+                        if (s.StreamId == null)
+                        {
+                            var open = new Dictionary<string, object> { { "namespace", s.Namespace }, { "kind", "coding_session" }, { "external_ref", "opencode:" + s.Key.Substring(0, 16) } };
+                            var r = Post("/v1/streams", ser.Serialize(open), ser);
+                            if (r != null && r.ContainsKey("stream_id")) s.StreamId = Convert.ToString(r["stream_id"]);
+                        }
+                        if (s.StreamId != null)
+                        {
+                            foreach (var o in job.Value) ((Dictionary<string, object>)o)["stream_id"] = s.StreamId;
+                            Post("/v1/events", ser.Serialize(new Dictionary<string, object> { { "events", job.Value } }), ser);
+                        }
+                    }
+                    if ((DateTime.UtcNow - lastSweep).TotalSeconds > 30)
+                    {
+                        lastSweep = DateTime.UtcNow;
+                        var idle = new List<Sess>();
+                        lock (_gate)
+                        {
+                            foreach (var kv in _sessions)
+                                if ((DateTime.UtcNow - kv.Value.LastSeen).TotalSeconds > IdleCloseSec) idle.Add(kv.Value);
+                            foreach (var x in idle) _sessions.Remove(x.Key);
+                        }
+                        foreach (var x in idle)
+                            if (x.StreamId != null) Post("/v1/streams/" + x.StreamId + "/close", "{\"status\":\"closed\"}", ser);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static Dictionary<string, object> Post(string path, string body, JavaScriptSerializer ser)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    var req = (HttpWebRequest)WebRequest.Create(_base + path);
+                    req.Method = "POST";
+                    req.ContentType = "application/json";
+                    req.Headers["Authorization"] = "Bearer " + _token;
+                    req.Timeout = 4000;
+                    req.ReadWriteTimeout = 4000;
+                    req.Proxy = null;
+                    var bytes = Encoding.UTF8.GetBytes(body);
+                    req.ContentLength = bytes.Length;
+                    using (var rs = req.GetRequestStream()) rs.Write(bytes, 0, bytes.Length);
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        string txt = sr.ReadToEnd();
+                        return ser.DeserializeObject(txt) as Dictionary<string, object>;
+                    }
+                }
+                catch { Thread.Sleep(150 * (attempt + 1)); }
+            }
+            return null;
         }
     }
 }
