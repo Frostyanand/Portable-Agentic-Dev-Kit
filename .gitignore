@@ -16,14 +16,16 @@ core/state/
 core/toolchain/
 core/tools/
 
-# OpenCode runtime binaries, caches, SQLite DBs, logs & per-project user memory
+# OpenCode & Claude Code runtime binaries, caches, SQLite DBs & per-project state
 agent/bin/
 agent/cache/
+agent/claude_code/
 agent/data/
 agent/home/
 agent/state/
 agent/tmp/
 agent/workspace_memory/
+agent/config/claude_cloud/
 agent/config/opencode/ACTIVE_WORKSPACE.md
 agent/config/opencode/opencode.json
 agent/config/opencode/service.json

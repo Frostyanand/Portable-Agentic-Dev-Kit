@@ -341,3 +341,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-inference.ps1
 - **Wrong/port-11434 conflict:** Run **`CHECK.bat`** — this toolkit runs isolated on `11435` (Ollama) and `11436` (proxy) so host Ollama instances never interfere.
 - **Stale background processes:** Double-click **`STOP.bat`** to terminate only processes rooted inside this portable folder.
 - **Keep runtimes updated later:** Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -UpdateRuntimes -SkipModelPrompt`.
+
+
+## Serving a model to another app (`scripts/serve-model.ps1`)
+This is a non-interactive entry point that runs any model on demand, by path, including models stored outside this kit. It is a thin client of Jarvis Core's `/v1/runtime/acquire`: **Core owns the Ollama runtime**, the GPU leases, the GGUF import and the VRAM preload. Standalone use without Core is still available through the kit's own launcher.
+
+```powershell
+# a model from this kit
+scripts\serve-model.ps1 -ModelTag ornith-uncensored:9b -NumCtx 8192 -VramEstMb 5400
+# a model in an external Ollama store, imported once from a raw GGUF
+scripts\serve-model.ps1 -ModelTag mira-gemma4:e4b -ModelsDir D:\app\models\ollama -GgufPath D:\app\gemma.gguf
+# give the GPU back
+scripts\serve-model.ps1 -Release -LeaseId lease-0006
+```
+
+It prints one line of JSON: `lease_id`, `endpoint_url`, `execution_mode`, `gpu_pct`, `vram_mb` and `load_sec`. The Jarvis desktop app calls Core directly with the same fields (`models_dir`, `gguf_path`, `preload`).

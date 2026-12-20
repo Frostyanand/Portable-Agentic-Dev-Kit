@@ -23,6 +23,9 @@ $JarvisWorkspacesRoot = if ($OuterWsRoot) { Join-Path $OuterWsRoot "workspaces\a
 $AgentRoot = Join-Path $ProjectRoot "agent"
 $AgentBinDir = Join-Path $AgentRoot "bin"
 $OpenCodeExe = Join-Path $AgentBinDir "opencode.exe"
+$ClaudePrefixDir = Join-Path $AgentRoot "claude_code"
+$ClaudeLocalCmd = Join-Path $ClaudePrefixDir "node_modules\.bin\claude.cmd"
+$ClaudeCloudConfigDir = Join-Path $AgentRoot "config\claude_cloud"
 $ProxySrc = Join-Path $ScriptDir "src\OllamaToolProxy.cs"
 $ProxyExe = Join-Path $AgentBinDir "ollama-tool-proxy.exe"
 $AgentBrowserExe = Join-Path $AgentBinDir "agent-browser.exe"
@@ -60,6 +63,8 @@ $RequiredDirs = @(
     (Join-Path $OpenCodeConfigDir "commands"),
     (Join-Path $AgentRoot "config\opencode_cloud"),
     (Join-Path $AgentRoot "config\opencode_cloud\commands"),
+    $ClaudePrefixDir,
+    $ClaudeCloudConfigDir,
     (Join-Path $AgentRoot "data"),
     (Join-Path $AgentRoot "home"),
     (Join-Path $AgentRoot "state"),
@@ -130,6 +135,34 @@ if (-not (Test-Path $OpenCodeExe) -or $UpdateRuntimes) {
     Write-Host "  [OK] OpenCode CLI installed ($(& $OpenCodeExe --version 2>&1))." -ForegroundColor Green
 } else {
     Write-Host "  [SKIP] agent\bin\opencode.exe already present." -ForegroundColor DarkGreen
+}
+
+# 3b. Embedded Isolated Claude Code Cloud Harness (agent\claude_code + agent\config\claude_cloud)
+Write-Host "`n[3b/6] Checking isolated Claude Code cloud harness..." -ForegroundColor Yellow
+$ClaudeOnboardingFile = Join-Path $ClaudeCloudConfigDir ".claude.json"
+if (-not (Test-Path $ClaudeOnboardingFile)) {
+    [System.IO.File]::WriteAllText($ClaudeOnboardingFile, '{"hasCompletedOnboarding":true}', [System.Text.UTF8Encoding]::new($false))
+}
+$sysClaude = Get-Command claude -ErrorAction SilentlyContinue
+$npmCmd = Get-Command npm -ErrorAction SilentlyContinue
+if (-not (Test-Path $ClaudeLocalCmd) -or $UpdateRuntimes) {
+    if ($npmCmd) {
+        Write-Host "  Installing @anthropic-ai/claude-code cleanly into agent\claude_code..." -ForegroundColor Cyan
+        & $npmCmd.Source install --prefix $ClaudePrefixDir "@anthropic-ai/claude-code" --no-audit --no-fund --loglevel=error
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $ClaudeLocalCmd)) {
+            Write-Host "  [OK] Isolated Claude Code harness ready inside agent\claude_code\." -ForegroundColor Green
+        } elseif ($sysClaude) {
+            Write-Host "  [OK] Using system Claude Code CLI ($($sysClaude.Source)) with isolated CLAUDE_CONFIG_DIR." -ForegroundColor Green
+        } else {
+            Write-Host "  [WARN] Could not install @anthropic-ai/claude-code via npm (OpenCode remains available)." -ForegroundColor Yellow
+        }
+    } elseif ($sysClaude) {
+        Write-Host "  [OK] System Claude Code CLI detected ($($sysClaude.Source)); isolated under agent\config\claude_cloud." -ForegroundColor Green
+    } else {
+        Write-Host "  [INFO] Node/npm and claude CLI not found; install Node.js or Claude Code CLI to enable claude_code cloud harness." -ForegroundColor DarkGray
+    }
+} else {
+    Write-Host "  [SKIP] Isolated Claude Code harness already installed at agent\claude_code\." -ForegroundColor DarkGreen
 }
 
 if (-not (Test-Path $RgExe) -or $UpdateRuntimes) {
@@ -274,6 +307,27 @@ $CoreSetupCandidates = @(
     (Join-Path $ProjectRoot "core\scripts\setup.ps1")
 ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
 $CoreSetupScript = $CoreSetupCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $CoreSetupScript) {
+    $SiblingCoreDir = Join-Path $ParentDir "core"
+    $gitCmdCore = Get-Command git -ErrorAction SilentlyContinue
+    if ($gitCmdCore -and -not (Test-Path $SiblingCoreDir)) {
+        Write-Host "`n[5b/6] Jarvis Core not found one folder up ($SiblingCoreDir). Cloning core/ from Jarvis-Automation-Fabric..." -ForegroundColor Yellow
+        $tmpCoreClone = Join-Path $TmpDir "fabric_core_sparse"
+        if (Test-Path $tmpCoreClone) { Remove-Item $tmpCoreClone -Recurse -Force -ErrorAction SilentlyContinue }
+        & $gitCmdCore.Source clone --depth 1 --filter=blob:none --sparse "https://github.com/Frostyanand/Jarvis-Automation-Fabric.git" "$tmpCoreClone" 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            & $gitCmdCore.Source clone --depth 1 --filter=blob:none --sparse "git@github-Frostyanand:Frostyanand/Jarvis-Automation-Fabric.git" "$tmpCoreClone" 2>$null
+        }
+        if (Test-Path $tmpCoreClone) {
+            & $gitCmdCore.Source -C "$tmpCoreClone" sparse-checkout set core 2>$null | Out-Null
+            if (Test-Path (Join-Path $tmpCoreClone "core\scripts\setup.ps1")) {
+                robocopy (Join-Path $tmpCoreClone "core") $SiblingCoreDir /E /XD .git | Out-Null
+                $CoreSetupScript = Join-Path $SiblingCoreDir "scripts\setup.ps1"
+            }
+            Remove-Item $tmpCoreClone -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 if ($CoreSetupScript) {
     $CoreDir = Split-Path -Parent (Split-Path -Parent $CoreSetupScript)
     $CoreExeTarget = Join-Path $CoreDir "bin\jarvis-core.exe"

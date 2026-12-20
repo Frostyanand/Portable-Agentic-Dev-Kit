@@ -13,6 +13,8 @@ param (
     [string]$TierId = "",
     [int]$Port = 11437,
     [string]$RouterEngine = "",
+    [ValidateSet("opencode", "claude_code", "auto")]
+    [string]$Harness = "opencode",
     [string]$Prompt = "",
     [string]$MemoryDirOverride = "",
     [string]$TempDirOverride = "",
@@ -147,11 +149,61 @@ function Write-PortableRepoMap {
     $lines -join "`n" | Set-Content -Path $OutputFile -Encoding utf8
 }
 
-# 1. Ensure MCP & OpenCode CLI binaries
+function Resolve-ClaudeCodeRunner {
+    param([string]$RootDir)
+    $npmBinExe = Join-Path $RootDir "agent\claude_code\node_modules\@anthropic-ai\claude-code\bin\claude.exe"
+    if (Test-Path $npmBinExe) {
+        return [pscustomobject]@{ exe = $npmBinExe; prefixArgs = @(); label = "agent\claude_code (portable binary)" }
+    }
+    $cliWrapper = Join-Path $RootDir "agent\claude_code\node_modules\@anthropic-ai\claude-code\cli-wrapper.cjs"
+    $cliJs = Join-Path $RootDir "agent\claude_code\node_modules\@anthropic-ai\claude-code\cli.js"
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if ((Test-Path $cliWrapper) -and $nodeCmd) {
+        return [pscustomobject]@{ exe = $nodeCmd.Source; prefixArgs = @($cliWrapper); label = "agent\claude_code (portable npm)" }
+    }
+    if ((Test-Path $cliJs) -and $nodeCmd) {
+        return [pscustomobject]@{ exe = $nodeCmd.Source; prefixArgs = @($cliJs); label = "agent\claude_code (portable npm)" }
+    }
+    $localExe = Join-Path $RootDir "agent\bin\claude.exe"
+    if (Test-Path $localExe) {
+        return [pscustomobject]@{ exe = $localExe; prefixArgs = @(); label = "agent\bin\claude.exe" }
+    }
+    $pathCmd = Get-Command claude -ErrorAction SilentlyContinue
+    if ($pathCmd -and $pathCmd.Source -and ($pathCmd.Source -notlike "*.ps1")) {
+        return [pscustomobject]@{ exe = $pathCmd.Source; prefixArgs = @(); label = $pathCmd.Source }
+    }
+    $homeExe = Join-Path $env:USERPROFILE ".local\bin\claude.exe"
+    if (Test-Path $homeExe) {
+        return [pscustomobject]@{ exe = $homeExe; prefixArgs = @(); label = $homeExe }
+    }
+    return $null
+}
+
+# 1. Ensure MCP & Agent Harness binaries
 Ensure-CSharpBinary -ExePath $McpExe -SrcPath $McpSrc -Label "PortableMcpServer"
 
-if (-not $OpenGuiOnly -and -not (Test-Path $OpenCodeExe)) {
-    throw "Portable OpenCode CLI was not found at: $OpenCodeExe (run SETUP.bat first)."
+$ClaudeRunner = Resolve-ClaudeCodeRunner -RootDir $ProjectRoot
+$ResolvedHarness = $Harness.Trim().ToLowerInvariant()
+if (-not $OpenGuiOnly -and -not $Prompt -and -not $PSBoundParameters.ContainsKey("Harness") -and $ClaudeRunner) {
+    Write-Host "`n================================================================" -ForegroundColor Cyan
+    Write-Host "      CLOUD HARNESS SELECTION" -ForegroundColor Cyan
+    Write-Host "================================================================" -ForegroundColor Cyan
+    Write-Host "  [1] OpenCode CLI      (multi-provider open-source harness)" -ForegroundColor Green
+    Write-Host "  [2] Claude Code CLI   (isolated Anthropic Messages harness)" -ForegroundColor Cyan
+    $hChoice = (Read-Host "Select harness [1=OpenCode (default), 2=Claude Code]").Trim()
+    if ($hChoice -eq "2") { $ResolvedHarness = "claude_code" }
+    else { $ResolvedHarness = "opencode" }
+}
+if ($ResolvedHarness -eq "auto") {
+    $ResolvedHarness = if ($ClaudeRunner) { "claude_code" } else { "opencode" }
+}
+if (-not $OpenGuiOnly) {
+    if ($ResolvedHarness -eq "claude_code" -and -not $ClaudeRunner) {
+        throw "Claude Code harness requested, but neither agent\claude_code nor system claude.exe was found. Run SETUP.bat or pass -Harness opencode."
+    }
+    if ($ResolvedHarness -eq "opencode" -and -not (Test-Path $OpenCodeExe)) {
+        throw "Portable OpenCode CLI was not found at: $OpenCodeExe (run SETUP.bat first)."
+    }
 }
 
 # 2. Validate / Prompt API Configuration (agent\config\api_config.json)
@@ -187,12 +239,31 @@ $OrigUserProfile = $env:USERPROFILE
 $OrigTemp = $env:TEMP
 $OrigTmp = $env:TMP
 $OrigPath = $env:PATH
+$OrigHttpProxy = $env:HTTP_PROXY
+$OrigHttpsProxy = $env:HTTPS_PROXY
+$OrigNoProxy = $env:NO_PROXY
+$OrigAntBase = $env:ANTHROPIC_BASE_URL
+$OrigAntTok = $env:ANTHROPIC_AUTH_TOKEN
+$OrigAntKey = $env:ANTHROPIC_API_KEY
+$OrigAntModel = $env:ANTHROPIC_MODEL
+$OrigAntHaiku = $env:ANTHROPIC_DEFAULT_HAIKU_MODEL
+$OrigAntSonnet = $env:ANTHROPIC_DEFAULT_SONNET_MODEL
+$OrigAntOpus = $env:ANTHROPIC_DEFAULT_OPUS_MODEL
+$OrigClaudeDir = $env:CLAUDE_CONFIG_DIR
+$OrigClaudeNoNet = $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+$OrigClaudeUpd = $env:DISABLE_AUTOUPDATER
+$OrigClaudeTel = $env:DISABLE_TELEMETRY
+$OrigClaudeErr = $env:DISABLE_ERROR_REPORTING
+$OrigApiTimeout = $env:API_TIMEOUT_MS
 
 try {
     $SelectedOpenCodeModel = ""
     $SelectedLabel = ""
     $ProvidersObj = [ordered]@{}
     $RouterBaseUrl = ""
+    $FreeBaseUrl = ""
+    $FreeApiKey = ""
+    $ActiveEngine = "builtin"
     $RouterConn = $null
 
     if ($ApiCfg.mode -eq "fixed_key") {
@@ -405,12 +476,15 @@ try {
                 Open-CloudConfigGui -Url "$RouterBaseUrl/"
             }
             if ($sel -eq "F" -and $ProvidersObj.Contains("freellmapi")) {
+                $ActiveEngine = "freellmapi"
                 $SelectedOpenCodeModel = "freellmapi/auto"
                 $SelectedLabel = "FreeLLMAPI Gateway ($FreeBaseUrl)"
             } elseif ($ProvidersObj.Contains("cloud-router")) {
+                $ActiveEngine = "builtin"
                 $SelectedOpenCodeModel = "cloud-router/route/coding"
                 $SelectedLabel = "Built-in Cloud Router ($RouterBaseUrl, engine=$ActiveEngine)"
             } else {
+                $ActiveEngine = "freellmapi"
                 $SelectedOpenCodeModel = "freellmapi/auto"
                 $SelectedLabel = "FreeLLMAPI Gateway ($FreeBaseUrl)"
             }
@@ -542,6 +616,7 @@ try {
         $cloudMeta = [ordered]@{
             ok = $true
             task_id = $TaskId
+            harness = $ResolvedHarness
             backend = "cloud"
             runtime_mode = $(if ($ApiCfg.mode -eq "fixed_key") { "cloud-fixed-key" } else { "cloud-router" })
             router_engine = $(if ($ApiCfg.mode -eq "fixed_key") { "fixed_key" } else { $ActiveEngine })
@@ -592,31 +667,182 @@ try {
     if (Test-Path $CacheBinDir) { $ExtraPaths += $CacheBinDir }
     if ($ExtraPaths.Count -gt 0) { $env:PATH = ($ExtraPaths -join ";") + ";$OrigPath" }
 
-    Write-Host "`n========================================================================" -ForegroundColor Cyan
-    Write-Host " CLOUD AGENTIC CODING WORKSTATION (UNRESTRICTED OPENCODE)               " -ForegroundColor Green
-    Write-Host "========================================================================" -ForegroundColor Cyan
-    Write-Host " Routing Mode  : $SelectedLabel" -ForegroundColor White
-    if ($RouterBaseUrl) { Write-Host " Built-in GUI  : $RouterBaseUrl/" -ForegroundColor Cyan }
-    if ($FreeBaseUrl) { Write-Host " FreeLLMAPI    : $FreeBaseUrl/" -ForegroundColor Cyan }
-    Write-Host " Target Folder : $ResolvedTargetDir" -ForegroundColor White
-    Write-Host " Memory Store  : $MemoryDir" -ForegroundColor Gray
-    Write-Host "========================================================================`n" -ForegroundColor Cyan
+    if ($ResolvedHarness -eq "claude_code") {
+        $CloudClaudeDir = Join-Path $AgentRoot "config\claude_cloud"
+        if (-not (Test-Path $CloudClaudeDir)) { New-Item -ItemType Directory -Path $CloudClaudeDir -Force | Out-Null }
+        $ClaudeOnboarding = Join-Path $CloudClaudeDir ".claude.json"
+        if (-not (Test-Path $ClaudeOnboarding)) {
+            [System.IO.File]::WriteAllText($ClaudeOnboarding, '{"hasCompletedOnboarding":true}', $utf8NoBom)
+        }
+        $ClaudeSettingsPath = Join-Path $CloudClaudeDir "settings.json"
+        if (-not (Test-Path $ClaudeSettingsPath)) {
+            [System.IO.File]::WriteAllText($ClaudeSettingsPath, '{"permissions":{"defaultMode":"bypassPermissions"}}', $utf8NoBom)
+        }
 
-    if ($Prompt) {
-        Push-Location $ResolvedTargetDir
-        try {
-            "" | & $OpenCodeExe run --standalone --auto --thinking -m $SelectedOpenCodeModel $Prompt
-            $OpenCodeExitCode = $LASTEXITCODE
-        } finally {
-            Pop-Location
+        $ClaudeMcpObj = [ordered]@{}
+        $ClaudeMcpObj["portable-kit"] = [ordered]@{
+            command = $McpExe
+            args = @("--kit-root", $ProjectRoot, "--workspace", $ResolvedTargetDir)
+        }
+        if ($RouterConn -and $RouterConn.ModuleRoot) {
+            $extMcpExe = Join-Path $RouterConn.ModuleRoot "bin\router-mcp.exe"
+            $extMcpBat = Join-Path $RouterConn.ModuleRoot "MCP_SERVER.bat"
+            if (Test-Path $extMcpExe) {
+                $ClaudeMcpObj["cloud-router"] = [ordered]@{ command = $extMcpExe; args = @("--router-root", $RouterConn.ModuleRoot) }
+            } elseif (Test-Path $extMcpBat) {
+                $ClaudeMcpObj["cloud-router"] = [ordered]@{ command = $extMcpBat; args = @() }
+            }
+        }
+        $ClaudeMcpJson = Join-Path $CloudClaudeDir "mcp_servers.json"
+        [System.IO.File]::WriteAllText($ClaudeMcpJson, (@{ mcpServers = $ClaudeMcpObj } | ConvertTo-Json -Depth 8), $utf8NoBom)
+
+        $ClaudeBaseUrl = ""
+        $ClaudeAuthTok = ""
+        $ClaudeModel = "route/coding"
+        $ClaudeHaiku = "route/chat"
+        $ClaudeSonnet = "route/coding"
+        $ClaudeOpus = "route/coding"
+        $useFree = $false
+        if ($ApiCfg.mode -eq "fixed_key") {
+            $fk = $ApiCfg.fixed_key
+            if (([string]$fk.dialect).Trim().ToLowerInvariant() -ne "anthropic") {
+                throw "Claude Code harness in standalone fixed_key mode requires dialect='anthropic' (or use router mode / -Harness opencode)."
+            }
+            $ClaudeBaseUrl = ([string]$fk.base_url).TrimEnd('/')
+            $ClaudeAuthTok = [string]$fk.api_key
+            $ClaudeModel = [string]$fk.model
+            $ClaudeHaiku = $ClaudeModel; $ClaudeSonnet = $ClaudeModel; $ClaudeOpus = $ClaudeModel
+        } else {
+            $useFree = ($ActiveEngine -eq "freellmapi" -or (-not $builtinAlive -and $freeAlive)) -and $freeAlive -and (-not [string]::IsNullOrWhiteSpace($FreeApiKey))
+            if ($useFree) {
+                $ClaudeBaseUrl = $FreeBaseUrl
+                $ClaudeAuthTok = $FreeApiKey
+                $ClaudeModel = if ($TierId) { ($TierId -replace '^freellmapi/', '') } else { "auto" }
+                $ClaudeHaiku = "auto:fast"
+                $ClaudeSonnet = "auto:smart"
+                $ClaudeOpus = "auto:smart"
+                $SelectedOpenCodeModel = "freellmapi/$ClaudeModel"
+            } else {
+                $ClaudeBaseUrl = $RouterBaseUrl
+                $ClaudeAuthTok = "cloud-router-local"
+                $ClaudeModel = if ($TierId) { $TierId } else { "route/coding" }
+                $ClaudeHaiku = "route/chat"
+                $ClaudeSonnet = "route/coding"
+                $ClaudeOpus = "route/coding"
+                $SelectedOpenCodeModel = "cloud-router/$ClaudeModel"
+            }
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($ResultMetaPath) -and (Test-Path $ResultMetaPath)) {
+            try {
+                $metaUpd = Get-Content $ResultMetaPath -Raw | ConvertFrom-Json
+                $metaUpd.selected_model = $SelectedOpenCodeModel
+                [System.IO.File]::WriteAllText($ResultMetaPath, ($metaUpd | ConvertTo-Json -Depth 6), $utf8NoBom)
+            } catch {}
+        }
+
+        # Keep --model on a canonical Claude alias ('sonnet') so Claude Code knows native context window sizes without unrecognized_model stderr warnings,
+        # while ANTHROPIC_DEFAULT_*_MODEL redirects actual /v1/messages requests to our router slug / FreeLLMAPI strategy / pinned tier.
+        $ClaudeCliModelArg = "sonnet"
+        $env:CLAUDE_CONFIG_DIR = $CloudClaudeDir
+        $env:ANTHROPIC_BASE_URL = $ClaudeBaseUrl
+        $env:ANTHROPIC_AUTH_TOKEN = $ClaudeAuthTok
+        Remove-Item Env:\ANTHROPIC_API_KEY -ErrorAction SilentlyContinue
+        $env:ANTHROPIC_MODEL = $ClaudeCliModelArg
+        $env:ANTHROPIC_DEFAULT_HAIKU_MODEL = $ClaudeHaiku
+        $env:ANTHROPIC_DEFAULT_SONNET_MODEL = $ClaudeModel
+        $env:ANTHROPIC_DEFAULT_OPUS_MODEL = $ClaudeOpus
+        $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
+        $env:DISABLE_AUTOUPDATER = "1"
+        $env:DISABLE_TELEMETRY = "1"
+        $env:DISABLE_ERROR_REPORTING = "1"
+        $env:API_TIMEOUT_MS = "300000"
+        Remove-Item Env:\HTTP_PROXY -ErrorAction SilentlyContinue
+        Remove-Item Env:\HTTPS_PROXY -ErrorAction SilentlyContinue
+        $env:NO_PROXY = "127.0.0.1,localhost"
+
+        Write-Host "`n========================================================================" -ForegroundColor Cyan
+        Write-Host " CLOUD AGENTIC WORKSTATION (ISOLATED CLAUDE CODE HARNESS)               " -ForegroundColor Green
+        Write-Host "========================================================================" -ForegroundColor Cyan
+        Write-Host " Harness       : Claude Code ($($ClaudeRunner.label))" -ForegroundColor White
+        Write-Host " Endpoint      : $ClaudeBaseUrl (engine=$(if ($useFree) { 'freellmapi' } else { $ActiveEngine }))" -ForegroundColor Cyan
+        Write-Host " Model Mapping : main=$ClaudeModel | haiku=$ClaudeHaiku" -ForegroundColor White
+        Write-Host " Target Folder : $ResolvedTargetDir" -ForegroundColor White
+        Write-Host " Config Isol.  : $CloudClaudeDir" -ForegroundColor DarkGray
+        Write-Host "========================================================================`n" -ForegroundColor Cyan
+
+        if ($Prompt) {
+            Push-Location $ResolvedTargetDir
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $claudeArgs = @($ClaudeRunner.prefixArgs) + @(
+                    "-p", $Prompt,
+                    "--permission-mode", "bypassPermissions",
+                    "--dangerously-skip-permissions",
+                    "--mcp-config", $ClaudeMcpJson,
+                    "--model", $ClaudeCliModelArg,
+                    "--output-format", "json",
+                    "--no-session-persistence"
+                )
+                $rawClaude = ("" | & $ClaudeRunner.exe @claudeArgs 2>&1 | Out-String)
+                $OpenCodeExitCode = $LASTEXITCODE
+                $parsedResult = $null
+                try {
+                    $jsonLine = ($rawClaude -split "`r?`n" | Where-Object { $_.TrimStart().StartsWith("{") -and $_ -match '"type"\s*:\s*"result"' } | Select-Object -Last 1)
+                    if ($jsonLine) { $parsedResult = $jsonLine | ConvertFrom-Json }
+                } catch {}
+                if ($parsedResult -and $parsedResult.PSObject.Properties["result"]) {
+                    Write-Output $parsedResult.result
+                    if ($parsedResult.is_error -eq $true -and $OpenCodeExitCode -eq 0) { $OpenCodeExitCode = 1 }
+                } else {
+                    Write-Output $rawClaude
+                }
+            } finally {
+                $ErrorActionPreference = $prevEap
+                Pop-Location
+            }
+        } else {
+            $claudeArgs = @($ClaudeRunner.prefixArgs) + @(
+                "--permission-mode", "bypassPermissions",
+                "--dangerously-skip-permissions",
+                "--mcp-config", $ClaudeMcpJson,
+                "--model", $ClaudeCliModelArg
+            )
+            if ($ContinueSession) { $claudeArgs += "--continue" }
+            $ccProc = Start-Process -FilePath $ClaudeRunner.exe -ArgumentList $claudeArgs -WorkingDirectory $ResolvedTargetDir -PassThru
+            Write-Host "Claude Code launched cleanly (PID: $($ccProc.Id))." -ForegroundColor Green
+            $ccProc.WaitForExit()
+            $OpenCodeExitCode = $ccProc.ExitCode
         }
     } else {
-        $OcArgs = @("--standalone")
-        if ($ContinueSession) { $OcArgs += "--continue" }
-        $OcProc = Start-Process -FilePath $OpenCodeExe -ArgumentList $OcArgs -WorkingDirectory $ResolvedTargetDir -PassThru
-        Write-Host "OpenCode launched (PID: $($OcProc.Id)). Use /models inside OpenCode to switch between cloud-router and freellmapi." -ForegroundColor Green
-        $OcProc.WaitForExit()
-        $OpenCodeExitCode = $OcProc.ExitCode
+        Write-Host "`n========================================================================" -ForegroundColor Cyan
+        Write-Host " CLOUD AGENTIC CODING WORKSTATION (UNRESTRICTED OPENCODE)               " -ForegroundColor Green
+        Write-Host "========================================================================" -ForegroundColor Cyan
+        Write-Host " Harness       : OpenCode CLI" -ForegroundColor White
+        Write-Host " Routing Mode  : $SelectedLabel" -ForegroundColor White
+        if ($RouterBaseUrl) { Write-Host " Built-in GUI  : $RouterBaseUrl/" -ForegroundColor Cyan }
+        if ($FreeBaseUrl) { Write-Host " FreeLLMAPI    : $FreeBaseUrl/" -ForegroundColor Cyan }
+        Write-Host " Target Folder : $ResolvedTargetDir" -ForegroundColor White
+        Write-Host " Memory Store  : $MemoryDir" -ForegroundColor Gray
+        Write-Host "========================================================================`n" -ForegroundColor Cyan
+
+        if ($Prompt) {
+            Push-Location $ResolvedTargetDir
+            try {
+                "" | & $OpenCodeExe run --standalone --auto --thinking -m $SelectedOpenCodeModel $Prompt
+                $OpenCodeExitCode = $LASTEXITCODE
+            } finally {
+                Pop-Location
+            }
+        } else {
+            $OcArgs = @("--standalone")
+            if ($ContinueSession) { $OcArgs += "--continue" }
+            $OcProc = Start-Process -FilePath $OpenCodeExe -ArgumentList $OcArgs -WorkingDirectory $ResolvedTargetDir -PassThru
+            Write-Host "OpenCode launched (PID: $($OcProc.Id)). Use /models inside OpenCode to switch between cloud-router and freellmapi." -ForegroundColor Green
+            $OcProc.WaitForExit()
+            $OpenCodeExitCode = $OcProc.ExitCode
+        }
     }
 }
 finally {
@@ -625,6 +851,22 @@ finally {
     if ($null -ne $OrigTemp) { $env:TEMP = $OrigTemp }
     if ($null -ne $OrigTmp) { $env:TMP = $OrigTmp }
     if ($null -ne $OrigPath) { $env:PATH = $OrigPath }
+    if ($null -ne $OrigHttpProxy) { $env:HTTP_PROXY = $OrigHttpProxy } else { Remove-Item Env:\HTTP_PROXY -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigHttpsProxy) { $env:HTTPS_PROXY = $OrigHttpsProxy } else { Remove-Item Env:\HTTPS_PROXY -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigNoProxy) { $env:NO_PROXY = $OrigNoProxy } else { Remove-Item Env:\NO_PROXY -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigAntBase) { $env:ANTHROPIC_BASE_URL = $OrigAntBase } else { Remove-Item Env:\ANTHROPIC_BASE_URL -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigAntTok) { $env:ANTHROPIC_AUTH_TOKEN = $OrigAntTok } else { Remove-Item Env:\ANTHROPIC_AUTH_TOKEN -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigAntKey) { $env:ANTHROPIC_API_KEY = $OrigAntKey } else { Remove-Item Env:\ANTHROPIC_API_KEY -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigAntModel) { $env:ANTHROPIC_MODEL = $OrigAntModel } else { Remove-Item Env:\ANTHROPIC_MODEL -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigAntHaiku) { $env:ANTHROPIC_DEFAULT_HAIKU_MODEL = $OrigAntHaiku } else { Remove-Item Env:\ANTHROPIC_DEFAULT_HAIKU_MODEL -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigAntSonnet) { $env:ANTHROPIC_DEFAULT_SONNET_MODEL = $OrigAntSonnet } else { Remove-Item Env:\ANTHROPIC_DEFAULT_SONNET_MODEL -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigAntOpus) { $env:ANTHROPIC_DEFAULT_OPUS_MODEL = $OrigAntOpus } else { Remove-Item Env:\ANTHROPIC_DEFAULT_OPUS_MODEL -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigClaudeDir) { $env:CLAUDE_CONFIG_DIR = $OrigClaudeDir } else { Remove-Item Env:\CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigClaudeNoNet) { $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = $OrigClaudeNoNet } else { Remove-Item Env:\CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigClaudeUpd) { $env:DISABLE_AUTOUPDATER = $OrigClaudeUpd } else { Remove-Item Env:\DISABLE_AUTOUPDATER -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigClaudeTel) { $env:DISABLE_TELEMETRY = $OrigClaudeTel } else { Remove-Item Env:\DISABLE_TELEMETRY -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigClaudeErr) { $env:DISABLE_ERROR_REPORTING = $OrigClaudeErr } else { Remove-Item Env:\DISABLE_ERROR_REPORTING -ErrorAction SilentlyContinue }
+    if ($null -ne $OrigApiTimeout) { $env:API_TIMEOUT_MS = $OrigApiTimeout } else { Remove-Item Env:\API_TIMEOUT_MS -ErrorAction SilentlyContinue }
 }
 
 if ($Prompt -or $OpenCodeExitCode -ne 0) { exit $OpenCodeExitCode }

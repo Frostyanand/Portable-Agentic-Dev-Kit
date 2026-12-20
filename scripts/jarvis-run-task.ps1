@@ -12,6 +12,8 @@ param(
     [int]$WaitTimeoutSec = 30,
     [ValidateSet("local", "cloud", "auto")]
     [string]$Backend = "local",
+    [ValidateSet("opencode", "claude_code", "auto")]
+    [string]$Harness = "opencode",
     [string]$RouterEngine = "",
     [switch]$KeepWarm
 )
@@ -76,6 +78,7 @@ if ($ResolvedBackend -eq "cloud") {
     $cloudLauncher = Join-Path $ScriptDir "cloud-launcher.ps1"
     $cArgs = @{
         TargetDir = $WorkDir
+        Harness = $Harness
         MemoryDirOverride = $MetaDir
         TempDirOverride = $TmpDir
         ResultMetaPath = $MetaJson
@@ -125,6 +128,7 @@ $report = [ordered]@{
     ok = ($exitCode -eq 0)
     task_id = $TaskId
     backend = $ResolvedBackend
+    harness = $(if ($launchMeta -and $launchMeta.PSObject.Properties['harness'] -and $launchMeta.harness) { $launchMeta.harness } elseif ($ResolvedBackend -eq "local") { "opencode" } else { $Harness })
     router_engine = $(if ($launchMeta -and $launchMeta.PSObject.Properties['router_engine']) { $launchMeta.router_engine } else { $RouterEngine })
     model = $(if ($ResolvedBackend -eq "cloud" -and $launchMeta -and $launchMeta.PSObject.Properties['selected_model'] -and $launchMeta.selected_model) { $launchMeta.selected_model } else { $Model })
     runtime_mode = if ($launchMeta) { $launchMeta.runtime_mode } else { if ($ResolvedBackend -eq "cloud") { "cloud-router" } else { "core-leased" } }

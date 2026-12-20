@@ -241,6 +241,20 @@ if (Test-Path $OpenCodeExe) {
     $AllChecksPassed = $false
 }
 
+$ClaudeLocalExe = Join-Path $ProjectRoot "agent\claude_code\node_modules\@anthropic-ai\claude-code\bin\claude.exe"
+$ClaudeLocalJs = Join-Path $ProjectRoot "agent\claude_code\node_modules\@anthropic-ai\claude-code\cli.js"
+$ClaudeSys = Get-Command claude -ErrorAction SilentlyContinue
+if (Test-Path $ClaudeLocalExe) {
+    $ccVer = (& $ClaudeLocalExe --version 2>&1) -join " "
+    LogMsg "  [PASS] Isolated Claude Code harness ready ($ccVer inside agent\claude_code\)" "Green"
+} elseif (Test-Path $ClaudeLocalJs) {
+    LogMsg "  [PASS] Isolated Claude Code harness ready (agent\claude_code\)" "Green"
+} elseif ($ClaudeSys -or (Test-Path (Join-Path $env:USERPROFILE ".local\bin\claude.exe"))) {
+    LogMsg "  [PASS] Claude Code harness detected on system (runs isolated under agent\config\claude_cloud)" "Green"
+} else {
+    LogMsg "  [WARN] Optional Claude Code cloud harness not installed (re-run SETUP.bat with npm if desired)." "DarkYellow"
+}
+
 if (Test-Path $ProxyExe) {
     LogMsg "  [PASS] Offline Tool-Call Proxy ready (agent\bin\ollama-tool-proxy.exe)" "Green"
 } else {
