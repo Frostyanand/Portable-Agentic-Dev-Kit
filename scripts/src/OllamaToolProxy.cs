@@ -448,13 +448,18 @@ namespace PortableOllama
 
                 int prunedCount = 0;
                 int keepRecentTools = 6;
-                for (int ti = 0; ti < toolMsgIndices.Count - keepRecentTools; ti++)
+                // Block-aligned masking: mask old tool outputs in deterministic blocks of 4 so the prompt prefix
+                // (KV cache) stays stable instead of shifting on every single tool turn.
+                int maskBlockSize = 4;
+                int rawOlder = toolMsgIndices.Count - keepRecentTools;
+                int maskEnd = rawOlder > 0 ? (rawOlder / maskBlockSize) * maskBlockSize : 0;
+                for (int ti = 0; ti < maskEnd; ti++)
                 {
                     var tDict = msgs[toolMsgIndices[ti]] as Dictionary<string, object>;
                     if (tDict != null && tDict.ContainsKey("content") && tDict["content"] is string)
                     {
                         string tc = (string)tDict["content"];
-                        if (tc.Length > 1000)
+                        if (tc.Length > 1000 && !tc.Contains("[truncated "))
                         {
                             int omitted = tc.Length - 800;
                             tDict["content"] = tc.Substring(0, 600) +
@@ -1340,6 +1345,7 @@ namespace PortableOllama
             public int Logged;
             public int Segment;
             public DateTime LastSeen;
+            public bool ContextInjected;
             public Dictionary<string, string> ToolNames = new Dictionary<string, string>();
         }
 
@@ -1421,6 +1427,7 @@ namespace PortableOllama
                 string key = Sha1(project + "|" + (firstUser.Length > 500 ? firstUser.Substring(0, 500) : firstUser));
                 var events = new List<object>();
                 Sess s;
+                bool injectNow = false;
                 lock (_gate)
                 {
                     if (!_sessions.TryGetValue(key, out s))
@@ -1429,14 +1436,22 @@ namespace PortableOllama
                         _sessions[key] = s;
                     }
                     s.LastSeen = DateTime.UtcNow;
+                    if (!s.ContextInjected)
+                    {
+                        s.ContextInjected = true;
+                        injectNow = Environment.GetEnvironmentVariable("MEMFAB_NO_INJECT") != "1";
+                    }
                     if (convo.Count < s.Logged) { s.Segment++; s.Logged = 0; }   // history was compacted: a new segment
                     for (int i = s.Logged; i < convo.Count; i++) AddEvents(s, convo[i], i, events);
                     s.Logged = convo.Count;
-                    if (events.Count == 0) return;
-                    while (_queue.Count >= MaxQueue) _queue.Dequeue();
-                    _queue.Enqueue(new KeyValuePair<Sess, List<object>>(s, events));
-                    Monitor.PulseAll(_gate);
+                    if (events.Count > 0)
+                    {
+                        while (_queue.Count >= MaxQueue) _queue.Dequeue();
+                        _queue.Enqueue(new KeyValuePair<Sess, List<object>>(s, events));
+                        Monitor.PulseAll(_gate);
+                    }
                 }
+                if (injectNow) InjectContext(msgs, s.Namespace, firstUser);
             }
             catch { }
         }
@@ -1600,6 +1615,61 @@ namespace PortableOllama
                 }
                 catch { }
             }
+        }
+
+        private static void InjectContext(object[] msgs, string ns, string firstUser)
+        {
+            try
+            {
+                var ser = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
+                string q = firstUser.Length > 400 ? firstUser.Substring(0, 400) : firstUser;
+                var body = new Dictionary<string, object> {
+                    { "query", q },
+                    { "scopes", new[] { ns, "user/prefs" } },
+                    { "budget", 900 }
+                };
+                var r = PostOnce("/v1/recall", ser.Serialize(body), ser, 800);
+                if (r == null || !r.ContainsKey("packet_text")) return;
+                string pk = Convert.ToString(r["packet_text"]).Trim();
+                if (pk.Length == 0) return;
+                string block = "\n\n[MEMORY CONTEXT]\n" + pk;
+                foreach (var m in msgs)
+                {
+                    var d = m as Dictionary<string, object>;
+                    if (d == null || !d.ContainsKey("role")) continue;
+                    string role = Convert.ToString(d["role"]);
+                    if (role == "system" || role == "developer")
+                    {
+                        string cur = TextOf(d);
+                        if (!cur.Contains("[MEMORY CONTEXT]")) d["content"] = cur + block;
+                        return;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static Dictionary<string, object> PostOnce(string path, string body, JavaScriptSerializer ser, int timeoutMs)
+        {
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create(_base + path);
+                req.Method = "POST";
+                req.ContentType = "application/json";
+                req.Headers["Authorization"] = "Bearer " + _token;
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.Proxy = null;
+                var bytes = Encoding.UTF8.GetBytes(body);
+                req.ContentLength = bytes.Length;
+                using (var rs = req.GetRequestStream()) rs.Write(bytes, 0, bytes.Length);
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    return ser.DeserializeObject(sr.ReadToEnd()) as Dictionary<string, object>;
+                }
+            }
+            catch { return null; }
         }
 
         private static Dictionary<string, object> Post(string path, string body, JavaScriptSerializer ser)
