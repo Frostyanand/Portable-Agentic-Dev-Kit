@@ -311,7 +311,11 @@ namespace PortableQaKit
                 @"(?i)\b(?:rmdir|rd)\s+/s\b[^\r\n]*(?:[/\\]|\.\.|[a-z]:)",
                 @"(?i)\bdel\s+/(?:f|s|q)[^\r\n]*(?:[a-z]:[/\\]|\.\.)",
                 @"(?i)\bremove-item\b[^\r\n]*(?:\.\.|[a-z]:[/\\]|\$env:|\$home|~)",
-                @"(?i)\b(?:erase|cleanmgr|sfc|chkdsk)\b"
+                @"(?i)\b(?:erase|cleanmgr|sfc|chkdsk)\b",
+                @"(?i)\b(?:python|python3|py)\b[^\r\n]*\s-c\b",
+                @"(?i)\bnode(?:\.exe)?\b[^\r\n]*\s(?:-e|--eval)\b",
+                @"(?i)\\\\[^\s\\]+\\[^\s\\]+",
+                @"(?i)\b(?:ri|mi|cpi|sc|rm)\b\s+[^\r\n]*(?:\.\.|[a-z]:[/\\]|\$env:|\$home|%[a-z_]+%|~)"
             };
 
             foreach (string pat in hardBanned)
@@ -324,14 +328,15 @@ namespace PortableQaKit
             }
 
             // Detect explicit absolute Windows drive targets in destructive/write operations pointing outside workdir
-            var writeCmdMatch = Regex.Match(cmd, @"(?i)\b(del|erase|rmdir|rd|move|ren|rename|copy|xcopy|robocopy|remove-item|move-item|copy-item|set-content|add-content|out-file|new-item)\b");
-            bool hasRedirect = Regex.IsMatch(cmd, @"(?:^|[^0-9])>>?\s*(?:[""']?([a-zA-Z]:[/\\][^""'\s]+)|(\.\.))");
+            var writeCmdMatch = Regex.Match(cmd, @"(?i)\b(del|erase|rmdir|rd|move|ren|rename|copy|xcopy|robocopy|remove-item|move-item|copy-item|set-content|add-content|out-file|new-item|ri|mi|cpi|sc)\b");
+            bool hasRedirect = Regex.IsMatch(cmd, @"(?:^|[^0-9])>>?\s*(?:""([a-zA-Z]:[/\\][^""]+)""|'([a-zA-Z]:[/\\][^']+)'|([a-zA-Z]:[/\\][^""'\s;|&>]+)|(\.\.))");
             if (hasRedirect)
             {
-                foreach (Match m in Regex.Matches(cmd, @"(?:^|[^0-9])>>?\s*[""']?([a-zA-Z]:[/\\][^""'\s]+|\.\.[^""'\s]*)"))
+                foreach (Match m in Regex.Matches(cmd, @"(?:^|[^0-9])>>?\s*(?:""([a-zA-Z]:[/\\][^""]+)""|'([a-zA-Z]:[/\\][^']+)'|([a-zA-Z]:[/\\][^""'\s;|&>]+)|(\.\.[^""'\s]*))"))
                 {
-                    string tgt = m.Groups[1].Value;
-                    string resolved = Path.IsPathRooted(tgt) ? Path.GetFullPath(tgt) : Path.GetFullPath(Path.Combine(workdir, tgt));
+                    string tgt = m.Groups[1].Success ? m.Groups[1].Value : (m.Groups[2].Success ? m.Groups[2].Value : (m.Groups[3].Success ? m.Groups[3].Value : m.Groups[4].Value));
+                    string resolved = tgt;
+                    try { resolved = Path.IsPathRooted(tgt) ? Path.GetFullPath(tgt) : Path.GetFullPath(Path.Combine(workdir, tgt)); } catch { reason = "Blocked invalid redirect path: " + tgt; return false; }
                     if (!Program.IsPathInside(resolved, workdir))
                     {
                         reason = "Blocked output redirection outside working directory: " + resolved;
@@ -342,20 +347,22 @@ namespace PortableQaKit
 
             if (writeCmdMatch.Success)
             {
-                if (Regex.IsMatch(cmd, @"(?<!\S)\.\.[/\\]"))
+                if (Regex.IsMatch(cmd, @"(?<!\S)\.\.[/\\]") || Regex.IsMatch(cmd, @"\bcd\s+\.\."))
                 {
                     reason = "Blocked parent-directory traversal (..) in file-mutating command.";
                     return false;
                 }
-                foreach (Match dm in Regex.Matches(cmd, @"[a-zA-Z]:[/\\][^""'\s;|&>]+"))
+                foreach (Match dm in Regex.Matches(cmd, @"""([a-zA-Z]:[/\\][^""]+)""|'([a-zA-Z]:[/\\][^']+)'|([a-zA-Z]:[/\\][^""'\s;|&>]+)"))
                 {
-                    string resolved = Path.GetFullPath(dm.Value);
+                    string rawPath = dm.Groups[1].Success ? dm.Groups[1].Value : (dm.Groups[2].Success ? dm.Groups[2].Value : dm.Groups[3].Value);
+                    string sanitized = rawPath.Replace("*", "x").Replace("?", "x");
+                    string resolved;
+                    try { resolved = Path.GetFullPath(sanitized); } catch { reason = "Blocked invalid path in mutating command: " + rawPath; return false; }
                     string memDir = Environment.GetEnvironmentVariable("PORTABLE_MEMORY_DIR") ?? "";
                     bool inMem = !string.IsNullOrEmpty(memDir) && Program.IsPathInside(resolved, memDir);
                     if (!Program.IsPathInside(resolved, workdir) && !inMem)
                     {
-                        // Allow read-only source ONLY if command is copy/copy-item and target isn't external? Better: force copy-in for external files!
-                        reason = "Blocked mutating command referencing path outside workdir (" + workdir + "): " + resolved + ". Use 'safe-shell copy-in' first if copying an external file into the workspace.";
+                        reason = "Blocked mutating command referencing path outside workdir (" + workdir + "): " + rawPath + ". Use 'safe-shell copy-in' first if copying an external file into the workspace.";
                         return false;
                     }
                 }
@@ -989,7 +996,9 @@ namespace PortableQaKit
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
             string sqliteExe = Program.FindExeBesideSelf("sqlite3.exe");
 
-            string flags = jsonOutput ? "-json " : "";
+            string flags = "-safe " + (jsonOutput ? "-json " : "");
+            if (Regex.IsMatch(sql ?? "", @"(?im)(?:^\s*\.(?:shell|system|load|import|output|open|save|backup|restore)\b|\bATTACH\s+DATABASE\b|\bload_extension\s*\()"))
+                throw new Exception("Blocked unsafe SQLite meta-command or ATTACH/load_extension.");
             var psi = new ProcessStartInfo
             {
                 FileName = sqliteExe,

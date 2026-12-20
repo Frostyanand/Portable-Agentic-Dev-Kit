@@ -1346,6 +1346,7 @@ namespace PortableOllama
             public int Segment;
             public DateTime LastSeen;
             public bool ContextInjected;
+            public string MemoryBlock;
             public Dictionary<string, string> ToolNames = new Dictionary<string, string>();
         }
 
@@ -1428,6 +1429,7 @@ namespace PortableOllama
                 var events = new List<object>();
                 Sess s;
                 bool injectNow = false;
+                string cachedBlock = null;
                 lock (_gate)
                 {
                     if (!_sessions.TryGetValue(key, out s))
@@ -1436,10 +1438,18 @@ namespace PortableOllama
                         _sessions[key] = s;
                     }
                     s.LastSeen = DateTime.UtcNow;
-                    if (!s.ContextInjected)
+                    bool allowInject = Environment.GetEnvironmentVariable("MEMFAB_NO_INJECT") != "1";
+                    if (allowInject)
                     {
-                        s.ContextInjected = true;
-                        injectNow = Environment.GetEnvironmentVariable("MEMFAB_NO_INJECT") != "1";
+                        if (!s.ContextInjected)
+                        {
+                            s.ContextInjected = true;
+                            injectNow = true;
+                        }
+                        else if (!string.IsNullOrEmpty(s.MemoryBlock))
+                        {
+                            cachedBlock = s.MemoryBlock;
+                        }
                     }
                     if (convo.Count < s.Logged) { s.Segment++; s.Logged = 0; }   // history was compacted: a new segment
                     for (int i = s.Logged; i < convo.Count; i++) AddEvents(s, convo[i], i, events);
@@ -1451,7 +1461,15 @@ namespace PortableOllama
                         Monitor.PulseAll(_gate);
                     }
                 }
-                if (injectNow) InjectContext(msgs, s.Namespace, firstUser);
+                if (injectNow)
+                {
+                    string blk = InjectContext(msgs, s.Namespace, firstUser);
+                    if (!string.IsNullOrEmpty(blk)) { lock (_gate) { s.MemoryBlock = blk; } }
+                }
+                else if (!string.IsNullOrEmpty(cachedBlock))
+                {
+                    ApplyMemoryBlock(msgs, cachedBlock);
+                }
             }
             catch { }
         }
@@ -1617,7 +1635,7 @@ namespace PortableOllama
             }
         }
 
-        private static void InjectContext(object[] msgs, string ns, string firstUser)
+        private static string InjectContext(object[] msgs, string ns, string firstUser)
         {
             try
             {
@@ -1629,24 +1647,30 @@ namespace PortableOllama
                     { "budget", 900 }
                 };
                 var r = PostOnce("/v1/recall", ser.Serialize(body), ser, 800);
-                if (r == null || !r.ContainsKey("packet_text")) return;
+                if (r == null || !r.ContainsKey("packet_text")) return null;
                 string pk = Convert.ToString(r["packet_text"]).Trim();
-                if (pk.Length == 0) return;
+                if (pk.Length == 0) return null;
                 string block = "\n\n[MEMORY CONTEXT]\n" + pk;
-                foreach (var m in msgs)
+                ApplyMemoryBlock(msgs, block);
+                return block;
+            }
+            catch { return null; }
+        }
+
+        private static void ApplyMemoryBlock(object[] msgs, string block)
+        {
+            foreach (var m in msgs)
+            {
+                var d = m as Dictionary<string, object>;
+                if (d == null || !d.ContainsKey("role")) continue;
+                string role = Convert.ToString(d["role"]);
+                if (role == "system" || role == "developer")
                 {
-                    var d = m as Dictionary<string, object>;
-                    if (d == null || !d.ContainsKey("role")) continue;
-                    string role = Convert.ToString(d["role"]);
-                    if (role == "system" || role == "developer")
-                    {
-                        string cur = TextOf(d);
-                        if (!cur.Contains("[MEMORY CONTEXT]")) d["content"] = cur + block;
-                        return;
-                    }
+                    string cur = TextOf(d);
+                    if (!cur.Contains("[MEMORY CONTEXT]")) d["content"] = cur + block;
+                    return;
                 }
             }
-            catch { }
         }
 
         private static Dictionary<string, object> PostOnce(string path, string body, JavaScriptSerializer ser, int timeoutMs)

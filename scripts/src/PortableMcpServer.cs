@@ -2515,11 +2515,12 @@ namespace PortableMcp
                 catch { }
             }
 
-            for (int p = 11437; p <= 11442; p++)
+            for (int p = 11437; p <= 11441; p++)
             {
                 if (p == 11440) continue;
                 string u = "http://127.0.0.1:" + p;
-                if (TryHttpGet(u + "/health", 450) != null) return u;
+                string hr = TryHttpGet(u + "/health", 450);
+                if (hr != null && hr.Contains("\"port\"")) return u;
             }
 
             if (autoStart)
@@ -2538,7 +2539,7 @@ namespace PortableMcp
                 string workDir = !string.IsNullOrEmpty(extMod) ? extMod : _kitRoot;
                 if (File.Exists(routerExe))
                 {
-                    for (int p = 11437; p <= 11442; p++)
+                    for (int p = 11437; p <= 11441; p++)
                     {
                         if (p == 11440) continue;
                         try
