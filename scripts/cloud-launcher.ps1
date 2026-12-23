@@ -6,6 +6,8 @@
       - In "router" mode: connects to Jarvis Cloud Router Module (Built-in :11437 and/or FreeLLMAPI :3001),
         honoring -RouterEngine (builtin | freellmapi | auto) or Master preferences.
       - In "fixed_key" mode: runs completely standalone against a single configured API key & URL with zero external routers.
+    $env:PORTABLE_TASK_ENDPOINT (JSON: base_url, api_key, model, context_limit, output_limit) replaces all of that for one run.
+    Its key stays in memory: opencode.json only names the environment variable that holds it.
 #>
 [CmdletBinding()]
 param (
@@ -207,7 +209,27 @@ if (-not $OpenGuiOnly) {
 }
 
 # 2. Validate / Prompt API Configuration (agent\config\api_config.json)
-$ApiCfg = Ensure-PortableApiConfig -KitRoot $ProjectRoot -RequireCloudConfig -NonInteractive:([bool]$Prompt)
+$TaskEndpoint = $null
+if (-not [string]::IsNullOrWhiteSpace($env:PORTABLE_TASK_ENDPOINT)) {
+    $TaskEndpoint = $env:PORTABLE_TASK_ENDPOINT | ConvertFrom-Json
+    Remove-Item Env:\PORTABLE_TASK_ENDPOINT
+}
+if ($TaskEndpoint) {
+    $env:PORTABLE_TASK_API_KEY = $(if ($TaskEndpoint.api_key) { [string]$TaskEndpoint.api_key } else { "none" })
+    $ApiCfg = [pscustomobject]@{
+        mode = "fixed_key"
+        fixed_key = [pscustomobject]@{
+            dialect = "openai"
+            base_url = [string]$TaskEndpoint.base_url
+            api_key = "{env:PORTABLE_TASK_API_KEY}"
+            model = [string]$TaskEndpoint.model
+            context_limit = $TaskEndpoint.context_limit
+            output_limit = $TaskEndpoint.output_limit
+        }
+    }
+} else {
+    $ApiCfg = Ensure-PortableApiConfig -KitRoot $ProjectRoot -RequireCloudConfig -NonInteractive:([bool]$Prompt)
+}
 $ApiCfgPath = Get-PortableApiConfigPath -KitRoot $ProjectRoot
 
 if ($OpenGuiOnly) {
@@ -598,6 +620,11 @@ try {
         model = $SelectedOpenCodeModel
     }
 
+    if ($TaskEndpoint) {
+        # OpenCode lists every skill of the Windows user in each request. A large collection fills the whole context before any work starts.
+        $OpenCodeConfigObj.permission.skill = "deny"
+    }
+
     $OpenCodeJsonPath = Join-Path $CloudOpenCodeDir "opencode.json"
     $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
     [System.IO.File]::WriteAllText($OpenCodeJsonPath, ($OpenCodeConfigObj | ConvertTo-Json -Depth 12), $utf8NoBom)
@@ -618,7 +645,7 @@ try {
             task_id = $TaskId
             harness = $ResolvedHarness
             backend = "cloud"
-            runtime_mode = $(if ($ApiCfg.mode -eq "fixed_key") { "cloud-fixed-key" } else { "cloud-router" })
+            runtime_mode = $(if ($TaskEndpoint) { "task-endpoint" } elseif ($ApiCfg.mode -eq "fixed_key") { "cloud-fixed-key" } else { "cloud-router" })
             router_engine = $(if ($ApiCfg.mode -eq "fixed_key") { "fixed_key" } else { $ActiveEngine })
             selected_model = $SelectedOpenCodeModel
             router_url = $RouterBaseUrl
@@ -846,6 +873,7 @@ try {
     }
 }
 finally {
+    Remove-Item Env:\PORTABLE_TASK_API_KEY -ErrorAction SilentlyContinue
     $env:HOME = $OrigHome
     $env:USERPROFILE = $OrigUserProfile
     if ($null -ne $OrigTemp) { $env:TEMP = $OrigTemp }

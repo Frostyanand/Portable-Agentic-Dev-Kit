@@ -130,6 +130,8 @@ Built-in OpenCode commands also available: `/models` (switch local or cloud/wate
 
 When you want frontier-model performance or need a seamless fallback when primary IDE/subscription limits run out, **`RUN_AGENT_CLOUD.bat`** launches an **unrestricted OpenCode pathway** (`agent\config\opencode_cloud\opencode.json`) backed by a local C# **Cloud Waterfall Router** (`agent\bin\cloud-router.exe` on `127.0.0.1:11437`):
 
+**One task on another model:** `run_agent_task` takes an optional `endpoint` (`base_url`, `api_key`, `model`, `context_limit`, `output_limit`) for any OpenAI-style address. That task then ignores `api_config.json`, and its key is written to no file. The Windows user's own skills are left out of such a task, because OpenCode puts the whole list into every request. Check it with `tests\task-endpoint.ps1` (offline).
+
 1. **All Cloud API Dialects Supported:**
    - **OpenAI-Compatible (`openai`):** OpenRouter, OpenAI, Groq, DeepSeek, Together AI, Fireworks AI, xAI Grok, Mistral, Cerebras, NVIDIA NIM, SiliconFlow, Perplexity, Ollama Cloud, Gemini OpenAI-compat, and custom endpoints.
    - **Anthropic Messages API (`anthropic`):** Native `/v1/messages` with `x-api-key`, prompt caching (`cache_control: ephemeral`), `tool_use`/`tool_result` mapping, and native `thinking` support.

@@ -852,6 +852,7 @@ namespace PortableMcp
                             { "harness", EnumProp("Coding harness for cloud tasks: 'opencode' (default), 'claude_code' (isolated Anthropic Messages harness), or 'auto' (prefers claude_code when installed in cloud mode). Local 6GB VRAM tasks stay on 'opencode'.", "opencode", "claude_code", "auto") },
                             { "router_engine", EnumProp("When backend uses cloud router mode: 'builtin' | 'freellmapi' | 'auto'.", "builtin", "freellmapi", "auto") },
                             { "model", Prop("string", "For backend='local': model tag from list_models (default 'qwen3.5:9b'). For backend='cloud': optional route/tier/model (e.g. 'route/coding', 'freellmapi/auto:smart', tier ID, or omit for smart coding default).") },
+                            { "endpoint", Prop("object", "Optional. Run this one task on a model at an OpenAI-style address instead of the configured backend: { base_url, api_key, model, context_limit, output_limit }. Uses the opencode harness and needs no api_config.json. The key is passed on in memory only.") },
                             { "use_core", EnumProp("Runtime provider mode for local backend: 'auto' (default, uses Core if available), 'core', or 'standalone'.", "auto", "core", "standalone") },
                             { "runtime_preference", EnumProp("Intelligent runtime allocation preference for local backend: 'auto' (default: gpu -> gpu_cpu_offload -> cpu_ram), 'gpu', 'gpu_cpu_offload', 'cpu_ram', or 'wait'.", "auto", "gpu", "gpu_cpu_offload", "cpu_ram", "wait") },
                             { "wait_timeout_sec", Prop("integer", "Seconds to wait for GPU if runtime_preference='wait' before falling back to cpu_ram (default 30).") },
@@ -1509,6 +1510,16 @@ namespace PortableMcp
             string taskId = SanitizeTaskId(JsonUtil.GetStr(args, "task_id", ""));
             if (string.IsNullOrWhiteSpace(taskId)) taskId = GenerateTaskId();
 
+            var endpoint = JsonUtil.GetDict(args, "endpoint");
+            if (endpoint != null)
+            {
+                Uri address;
+                bool usable = Uri.TryCreate(JsonUtil.GetStr(endpoint, "base_url", ""), UriKind.Absolute, out address)
+                    && (address.Scheme == "http" || address.Scheme == "https")
+                    && !string.IsNullOrWhiteSpace(JsonUtil.GetStr(endpoint, "model", ""));
+                if (!usable) throw new ArgumentException("endpoint needs an http(s) base_url and a model");
+            }
+
             var argsWithTask = new Dictionary<string, object>(args);
             argsWithTask["task_id"] = taskId;
             string ws = ResolveWorkspace(argsWithTask, true);
@@ -1532,6 +1543,13 @@ namespace PortableMcp
             var ctxFiles = JsonUtil.GetStrList(args, "context_files");
 
             string resolvedBackend = backend;
+            if (endpoint != null)
+            {
+                resolvedBackend = "cloud";
+                harness = "opencode";
+                routerEngine = "";
+                model = "";
+            }
             if (resolvedBackend == "auto")
             {
                 var apiCfg = LoadApiConfigDict();
@@ -1567,6 +1585,7 @@ namespace PortableMcp
             }
 
             var env = BuildWorkspaceEnv(ws, taskId);
+            if (endpoint != null) env["PORTABLE_TASK_ENDPOINT"] = JsonUtil.Serialize(endpoint); // not on the command line: other programs can read that
             string memDir = env["PORTABLE_MEMORY_DIR"];
             string tmpDir = env.ContainsKey("PORTABLE_TEMP_DIR_OVERRIDE") ? env["PORTABLE_TEMP_DIR_OVERRIDE"] : "";
             string launchMetaPath = Path.Combine(memDir, "launch_meta.json");
@@ -1676,7 +1695,7 @@ namespace PortableMcp
 
             string reportedModel = (resolvedBackend == "cloud" && launchMeta != null && !string.IsNullOrWhiteSpace(JsonUtil.GetStr(launchMeta, "selected_model")))
                 ? JsonUtil.GetStr(launchMeta, "selected_model")
-                : model;
+                : (endpoint != null ? JsonUtil.GetStr(endpoint, "model", "") : model);
             string defaultRuntimeMode = resolvedBackend == "cloud" ? "cloud-router" : (willUseCore ? "core-leased" : "standalone");
 
             var payload = new Dictionary<string, object>
