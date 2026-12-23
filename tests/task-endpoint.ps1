@@ -3,6 +3,7 @@
     Checks run_agent_task's `endpoint` against a stand-in model server on this computer. No real model, no network.
 .DESCRIPTION
     The task must go to the given address with the given key and model, need no api_config.json, and leave the key in no file and no output.
+    Then a task whose stand-in model searches for a skill and loads it, the way a real model would.
 #>
 param([int]$Port = 18765, [int]$Context = 131072)
 $ErrorActionPreference = "Stop"
@@ -21,8 +22,21 @@ $server = Start-Job -ArgumentList $Port {
         $model = try { ($body | ConvertFrom-Json).model } catch { "" }
         "$($c.Request.HttpMethod) $($c.Request.Url.AbsolutePath) | $($c.Request.Headers['Authorization']) | $model | $($body.Length) characters"
         $c.Response.ContentType = "text/event-stream"
-        $text = 'data: {"id":"1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"STAND-IN ANSWER"}}]}' + "`n`n" +
+        # A goal with TRY-SKILLS: search with the shell tool, then load, then answer with what arrived.
+        $call = $null; $answer = "STAND-IN ANSWER"
+        if ($body.Contains("TRY-SKILLS") -and $body.Contains('"tools"')) {
+            if ($body.Contains("SKILL-TEXT-ARRIVED")) { $answer = "THE SKILL WAS LOADED" }
+            elseif ($body -match '"role":"tool".*?([A-Z]:[^"<>|]*?folding-cranes\\\\SKILL\.md)') { $call = @{ name = "read"; arguments = '{"path":"' + $matches[1] + '"}' } }
+            elseif (-not $body.Contains('"role":"tool"')) { $call = @{ name = "shell"; arguments = '{"command":"portable-mcp --find-skill \"paper cranes\""}' } }
+            "SKILLS-SEEN: " + [regex]::Match($body, "## Skills.{0,900}").Value
+        }
+        $text = 'data: {"id":"1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"' + $answer + '"}}]}' + "`n`n" +
                 'data: {"id":"1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}' + "`n`ndata: [DONE]`n`n"
+        if ($call) {
+            $delta = @{ role = "assistant"; tool_calls = @(@{ index = 0; id = "call_$([guid]::NewGuid().ToString('N').Substring(0, 8))"; type = "function"; function = $call }) }
+            $text = "data: " + (@{ id = "1"; object = "chat.completion.chunk"; model = "m"; choices = @(@{ index = 0; delta = $delta }) } | ConvertTo-Json -Depth 9 -Compress) + "`n`n" +
+                    'data: {"id":"1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}' + "`n`ndata: [DONE]`n`n"
+        }
         $b = [System.Text.Encoding]::UTF8.GetBytes($text)
         $c.Response.OutputStream.Write($b, 0, $b.Length); $c.Response.Close()
     }
@@ -37,8 +51,8 @@ try {
         & "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:exe "/out:$exe" /r:System.Web.Extensions.dll $src
         if ($LASTEXITCODE -ne 0) { throw "the MCP server does not compile" }
     }
-    function Ask($endpoint, $extra = @{}) {
-        $a = @{ goal = "Say hello."; workspace = $work; backend = "cloud"; timeout_sec = 90; endpoint = $endpoint } + $extra
+    function Ask($endpoint, $extra = @{}, $Goal = "Say hello.") {
+        $a = @{ goal = $Goal; workspace = $work; backend = "cloud"; timeout_sec = 90; endpoint = $endpoint } + $extra
         $lines = @(
             (@{ jsonrpc = "2.0"; id = 1; method = "initialize"; params = @{ protocolVersion = "2024-11-05"; capabilities = @{}; clientInfo = @{ name = "t"; version = "1" } } } | ConvertTo-Json -Depth 8 -Compress),
             (@{ jsonrpc = "2.0"; id = 2; method = "tools/call"; params = @{ name = "run_agent_task"; arguments = $a } } | ConvertTo-Json -Depth 8 -Compress))
@@ -49,7 +63,7 @@ try {
     $seen = (Receive-Job $server | Out-String)
     "      requests: " + (($seen.Trim() -split "`r?`n" | ForEach-Object { ($_ -split " \| ")[-1] }) -join ", ")
     $largest = ($seen.Trim() -split "`r?`n" | ForEach-Object { [int](($_ -split " \| ")[-1] -replace " characters", "") } | Measure-Object -Maximum).Maximum
-    Check ($largest -lt 80000) "an empty task leaves room to work, whatever skills this Windows user has (largest request: $largest characters)"
+    Check ($largest -lt 40000) "an empty task leaves room to work, whatever skills this Windows user has (largest request: $largest characters)"
     Check ($out -match "STAND-IN ANSWER") "the answer comes from the given address"
     Check ($seen -match [regex]::Escape("| Bearer $Key | stand-in-model")) "it gets the given key and model"
     Check ($out -match 'task-endpoint') "the report says which kind of model did it"
@@ -65,9 +79,19 @@ try {
         Check ($r -match "endpoint needs" -and -not $r.Contains($Key)) "an unusable endpoint is refused before anything runs"
     }
     Check (-not (Receive-Job $server | Out-String).Trim()) "and nothing was sent for it"
+
+    $previousDirs = $env:PORTABLE_SKILL_DIRS; $env:PORTABLE_SKILL_DIRS = "$work-skills"
+    foreach ($s in @("folding-cranes", "Fold paper cranes."), @("other-thing", "Something else.")) {
+        New-Item -ItemType Directory "$work-skills\$($s[0])" | Out-Null
+        "---`nname: $($s[0])`ndescription: $($s[1])`n---`nSKILL-TEXT-ARRIVED" | Set-Content "$work-skills\$($s[0])\SKILL.md" -Encoding utf8
+    }
+    try { $out = Ask $good @{ harness = "opencode" } "TRY-SKILLS: help me fold paper cranes." } finally { $env:PORTABLE_SKILL_DIRS = $previousDirs }
+    $seen = (Receive-Job $server | Out-String)
+    Check ($seen -match "SKILLS-SEEN: ## Skills" -and $seen -match "folding-cranes: Fold paper cranes" -and $seen -match "Names in [^:]+:[^:]+: other-thing") "a task starts with the fitting skill and the names of the others"
+    Check ($out -match "THE SKILL WAS LOADED") "the model can search for a skill and load it"
 } finally {
     try { Invoke-WebRequest "http://localhost:$Port/stop" -UseBasicParsing -TimeoutSec 5 | Out-Null } catch {} # Stop-Job alone waits two minutes for a listener
     Remove-Job $server -Force
-    Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item $work, "$work-skills" -Recurse -Force -ErrorAction SilentlyContinue
 }
 if ($script:Failed) { "$script:Failed failed"; exit 1 } else { "all passed" }

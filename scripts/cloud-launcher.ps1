@@ -151,6 +151,20 @@ function Write-PortableRepoMap {
     $lines -join "`n" | Set-Content -Path $OutputFile -Encoding utf8
 }
 
+# The skills that fit the task and the names of the others, as text for the model. A problem here must not stop the task.
+function Get-SkillHints {
+    param([string]$Task, [string]$Workspace)
+    $before = [Console]::OutputEncoding
+    try {
+        $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        [Console]::OutputEncoding = $OutputEncoding
+        return ($Task | & $McpExe --suggest-skills --workspace $Workspace.TrimEnd("\") | Out-String).Trim()
+    } catch {
+        Write-Warning "Skills could not be listed: $($_.Exception.Message)"
+        return ""
+    } finally { try { [Console]::OutputEncoding = $before } catch {} }
+}
+
 function Resolve-ClaudeCodeRunner {
     param([string]$RootDir)
     $npmBinExe = Join-Path $RootDir "agent\claude_code\node_modules\@anthropic-ai\claude-code\bin\claude.exe"
@@ -575,6 +589,7 @@ try {
   - Tasks: ``$TasksFile``
   - Notes: ``$NotesFile``
 - **API Mode:** ``$($ApiCfg.mode)`` | **Model:** ``$SelectedOpenCodeModel``
+$(Get-SkillHints -Task $Prompt -Workspace $ResolvedTargetDir)
 "@ | Set-Content -Path $ActiveWorkspacePath -Encoding utf8
 
     # 4. Build Unrestricted Cloud opencode.json
@@ -608,7 +623,8 @@ try {
         }
         permission = [ordered]@{
             webfetch = "allow"; websearch = "allow"; execute = "allow"; subagent = "allow"
-            skill = "allow"; browser = "allow"; external_directory = "allow"
+            # OpenCode would describe every skill of the Windows user in each request. find_skill and use_skill of portable-kit replace that.
+            skill = "deny"; browser = "allow"; external_directory = "allow"
             bash = [ordered]@{
                 "*" = "allow"; "*format *" = "deny"; "*diskpart*" = "deny"; "*bcdedit*" = "deny"
                 "*vssadmin*" = "deny"; "*reg delete*" = "deny"; "*shutdown*" = "deny"
@@ -618,11 +634,6 @@ try {
         mcp = [ordered]@{ servers = $McpServers }
         provider = $ProvidersObj
         model = $SelectedOpenCodeModel
-    }
-
-    if ($TaskEndpoint) {
-        # OpenCode lists every skill of the Windows user in each request. A large collection fills the whole context before any work starts.
-        $OpenCodeConfigObj.permission.skill = "deny"
     }
 
     $OpenCodeJsonPath = Join-Path $CloudOpenCodeDir "opencode.json"

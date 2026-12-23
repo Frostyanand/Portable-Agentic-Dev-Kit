@@ -1,0 +1,77 @@
+# set | task text | skills that would be a good answer (any one of them); "-" means no skill should be suggested
+tune | Fill in this PDF form and merge it with the cover page | pdf-official
+tune | Make a PowerPoint about our quarterly results | pptx-official frontend-slides
+tune | Update the totals in the Excel sheet and add a chart | xlsx-official
+tune | Tailor my resume to this job description | cv-generator interview-coach
+tune | The login page looks ugly, make it look modern and polished | frontend-design design-taste-frontend redesign-existing-projects ui-ux-pro-max high-end-visual-design baseline-ui frontend-ui-engineering
+tune | Our Postgres query takes 9 seconds, make it faster | postgres-best-practices sql-optimization-patterns supabase-postgres-best-practices postgresql neon-postgres
+tune | Write unit tests for the Python parser with pytest | python-testing-patterns test-driven-development
+tune | The app crashes sometimes when I click save, find out why | systematic-debugging find-bugs
+tune | Build an MCP server that exposes our notes database | mcp-builder tool-design
+tune | Set up a GitHub Actions pipeline that runs tests on every push | github-actions-templates github-actions-advanced ci-cd-and-automation
+tune | Scrape all product prices from this website | web-scraper browser-automation
+tune | Add row level security to the Supabase tables | supabase supabase-postgres-best-practices nextjs-supabase-auth
+tune | Create a FastAPI endpoint with async database access | fastapi-pro fastapi-templates async-python-patterns
+tune | Write a PowerShell script that cleans old log files | powershell-windows windows-shell-reliability
+tune | Fine-tune a small language model on my dataset with LoRA | hugging-face-model-trainer trl-training
+tune | Transcribe this meeting recording and summarise it | audio-transcriber
+tune | Add drag and drop file upload to S3 | file-uploads
+tune | Speed up my slow React component, it re-renders too much | react-component-performance react-best-practices
+tune | Rename the variable cnt to count in utils.py | -
+tune | Say hello. | -
+tune | What does the function on line 40 do? | -
+tune | Change the port from 8080 to 9090 in config.json | -
+check | Extract the tables from invoice.pdf into a csv | pdf-official
+check | Write a Word document with tracked changes for the contract | docx-official
+check | Prepare me for the interview at a fintech company | interview-coach
+check | Improve my LinkedIn headline and about section | linkedin-profile-optimizer
+check | Add sign in with Google to our Next.js site | auth-implementation-patterns nextjs-supabase-auth neon-auth firebase
+check | Make the page usable with a keyboard and a screen reader | fixing-accessibility web-design-guidelines
+check | Build a spinning 3D product viewer for the homepage | 3d-web-experience threejs-fundamentals threejs-shaders
+check | Design the tables for a booking system | database-design postgresql
+check | Put the backend into a container with a small image | docker-expert
+check | Accept card payments and monthly subscriptions | stripe-integration
+check | Make a Telegram bot that answers questions about my files | telegram-bot-builder rag-engineer rag-implementation
+check | Answer questions over our documents with embeddings and a vector store | rag-engineer rag-implementation embedding-strategies hybrid-search-implementation
+check | Which quantized model fits in 8 GB of VRAM | huggingface-local-models local-llm-expert hf-mem
+check | Train an object detector on my photos | hugging-face-vision-trainer computer-vision-expert
+check | Resolve the conflicts from this git merge | resolving-merge-conflicts git-advanced-workflows
+check | Check the API for security holes | api-security-best-practices security-audit web-security-testing security-and-hardening
+check | Port the worker to async Rust with tokio | rust-async-patterns rust-pro
+check | Write a browser extension that saves highlighted text | browser-extension-builder
+check | Write end to end tests that click through checkout | e2e-testing-patterns playwright-skill webapp-testing browser-testing-with-devtools
+check | Research the best open source speech models and write a report | deep-research efficient-web-research
+check | Get the captions of a YouTube video | youtube-transcript
+check | Make a promo video in code with React | remotion-best-practices
+check | Force the model to always return valid JSON | llm-structured-output
+check | Write a README for this repository | readme
+check | Send WhatsApp messages from our server | whatsapp-cloud-api
+check | Fix the typo in the footer | -
+check | Delete the unused import in main.ts | -
+check | Print the numbers from 1 to 10 | -
+check | List the files in this folder | -
+# "fresh" was written after the search and its word list were finished, and is not used for tuning.
+fresh | Turn this Word file into a two page handout with a header and footer | docx-official
+fresh | Build a dashboard that shows sales per region at a glance | kpi-dashboard-design frontend-design data-storytelling ui-ux-pro-max
+fresh | Users complain that the site takes ages to load on phones | web-performance-optimization performance-optimization react-best-practices
+fresh | Move our signup form validation to zod | zod-validation-expert
+fresh | Refactor this 900 line file, nobody understands it any more | code-simplification code-refactoring-tech-debt improve-codebase-architecture
+fresh | Review my pull request before I merge it | code-review-and-quality requesting-code-review find-bugs receiving-code-review
+fresh | Write a cover letter for a backend developer position | cv-generator interview-coach copywriting
+fresh | Train a classifier that predicts customer churn from this csv | scikit-learn data-scientist ml-engineer
+fresh | Plot the loss curves of the two training runs | matplotlib data-scientist
+fresh | Our app needs an offline mode and an install button on mobile | progressive-web-app
+fresh | Upgrade the project from React 17 to 19 | dependency-upgrade react-best-practices react-patterns
+fresh | Store the API keys somewhere safer than the env file | secrets-management security-and-hardening
+fresh | Let people talk to the assistant by voice and answer with speech | voice-agents voice-ai-development
+fresh | Deploy the web app so that my friends can try it | deploy-to-vercel vercel-deployment shipping-and-launch
+fresh | Generate a logo picture for the project | image-generator canvas-design
+fresh | Make the agent remember things between conversations | agent-memory-systems
+fresh | Plan the work for a new billing feature before we write code | writing-plans spec-driven-development brainstorming
+fresh | Automate filling the job application forms on this portal | browser-automation playwright-skill computer-use-agents
+fresh | The C++ program leaks memory, clean up the pointers | cpp-pro
+fresh | Draw a diagram of how the services talk to each other | mermaid-expert
+fresh | Increase the timeout from 30 to 60 seconds | -
+fresh | Add a comment above the main function | -
+fresh | How many lines does server.js have? | -
+fresh | Rename the folder old to archive | -

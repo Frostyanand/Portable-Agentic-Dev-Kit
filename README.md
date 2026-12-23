@@ -130,7 +130,9 @@ Built-in OpenCode commands also available: `/models` (switch local or cloud/wate
 
 When you want frontier-model performance or need a seamless fallback when primary IDE/subscription limits run out, **`RUN_AGENT_CLOUD.bat`** launches an **unrestricted OpenCode pathway** (`agent\config\opencode_cloud\opencode.json`) backed by a local C# **Cloud Waterfall Router** (`agent\bin\cloud-router.exe` on `127.0.0.1:11437`):
 
-**One task on another model:** `run_agent_task` takes an optional `endpoint` (`base_url`, `api_key`, `model`, `context_limit`, `output_limit`) for any OpenAI-style address. That task then ignores `api_config.json`, and its key is written to no file. The Windows user's own skills are left out of such a task, because OpenCode puts the whole list into every request. Check it with `tests\task-endpoint.ps1` (offline).
+**One task on another model:** `run_agent_task` takes an optional `endpoint` (`base_url`, `api_key`, `model`, `context_limit`, `output_limit`) for any OpenAI-style address. That task then ignores `api_config.json`, and its key is written to no file. Check it with `tests\task-endpoint.ps1` (offline).
+
+**Skills without the long list:** left alone, OpenCode writes the name and description of every skill of the Windows user into each request, which can fill the whole context of a model. Cloud tasks therefore start with only the names (up to 5,000 characters; larger collections are just counted), plus the file of up to three skills that clearly fit. The model reads the `SKILL.md` it wants, and can search with `portable-mcp --find-skill "a few words"`. Other MCP clients get the same as the tools `find_skill` and `use_skill`. Skills come from `.opencode`, `.agents` and `.claude` in the project, then from `~\.agents\skills`, `~\.claude\skills` and `~\.config\opencode\skills`; set `PORTABLE_SKILL_DIRS` (separated by `;`) to use other folders than those three. Skills marked `disable-model-invocation: true` are left out. Local tasks have no skills, as before. Check it with `tests\skill-search.ps1` (`-Quality` also measures how often the right skill is found).
 
 1. **All Cloud API Dialects Supported:**
    - **OpenAI-Compatible (`openai`):** OpenRouter, OpenAI, Groq, DeepSeek, Together AI, Fireworks AI, xAI Grok, Mistral, Cerebras, NVIDIA NIM, SiliconFlow, Perplexity, Ollama Cloud, Gemini OpenAI-compat, and custom endpoints.
@@ -147,7 +149,7 @@ When you want frontier-model performance or need a seamless fallback when primar
      - **Keys & Models:** Manage API key accounts (with notes/descriptions), attach models per key, and test connections live.
      - **Deep Search:** Manage multiple ordered search/fetch API keys (`Tavily`, `Exa`, `Brave`, `Serper`, `Firecrawl`) and router cooldown/timeout policies.
 4. **Unrestricted Capabilities & Deep Web Search (`portable-mcp.exe`):**
-   - Enables OpenCode `subagent` (`@explore`, `@general`), `skill`, `webfetch`, `websearch`, `browser`, and `external_directory` (while keeping catastrophic OS-destructive `bash` guards).
+   - Enables OpenCode `subagent` (`@explore`, `@general`), skills, `webfetch`, `websearch`, `browser`, and `external_directory` (while keeping catastrophic OS-destructive `bash` guards).
    - Exposes `web_search`, `web_fetch`, and `deep_web_research` via `portable-mcp.exe`, cascading through configured search keys top-to-bottom with automatic zero-key DuckDuckGo/Bing and HTML-to-text page fetch fallback.
 
 ---

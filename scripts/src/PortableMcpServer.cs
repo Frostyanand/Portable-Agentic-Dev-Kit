@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -267,6 +268,311 @@ namespace PortableMcp
                 { "stdout", outSb.ToString().TrimEnd('\r', '\n') },
                 { "stderr", errSb.ToString().TrimEnd('\r', '\n') }
             };
+        }
+    }
+
+    /// <summary>
+    /// The agent skills (SKILL.md folders) on this computer. OpenCode would put the name and description of each one into every request;
+    /// this finds the few that fit a task, so that the model reads only those.
+    /// </summary>
+    internal sealed class SkillLibrary
+    {
+        public sealed class Skill
+        {
+            public string Name;
+            public string Description;
+            public string Root;
+            public string Folder;
+            public string File;
+            public Dictionary<string, double> Words; // word -> how much it says about this skill
+            public HashSet<string> NameWords;
+        }
+
+        private const int MaxDepth = 4;
+        private const int PartChars = 20000;
+        private const int DescriptionChars = 180;
+        private const int MaxNamesChars = 5000;
+        // Words of a task that say nothing about which skill it needs.
+        private static readonly HashSet<string> Ignored = new HashSet<string>((
+            "a about above add after again all also am an and any app application are as at be because been before build but by can change code could create did do does each every file files find " +
+            "fix for from get give go had has have help her here his how i if in into is it its just let like line list look make may me more most must my need new no not now of off on one only or " +
+            "our out over own please project put run same set she should so some something such task tasks than that the their them then there these they this those through to too under until up " +
+            "update us use used user using very want was way we were what when where which while who why will with work working works would write you your " +
+            "skill skills agent guide best practices practice expert comprehensive patterns pattern hello say thing things").Split(' '));
+        // Everyday words for what skills call by another name. One direction: the word on the left also searches for those on the right.
+        private static readonly Dictionary<string, string[]> AlsoMeans = new Dictionary<string, string[]>
+        {
+            { "powerpoint", new[] { "pptx", "presentation", "slide" } }, { "slide", new[] { "pptx", "presentation" } }, { "presentation", new[] { "pptx", "slide" } },
+            { "excel", new[] { "xlsx", "spreadsheet" } }, { "spreadsheet", new[] { "xlsx" } }, { "word", new[] { "docx" } }, { "docx", new[] { "word" } },
+            { "resume", new[] { "cv" } }, { "cv", new[] { "resume" } },
+            { "postgres", new[] { "postgresql" } }, { "postgresql", new[] { "postgres" } }, { "db", new[] { "database" } }, { "table", new[] { "database", "schema" } },
+            { "js", new[] { "javascript" } }, { "ts", new[] { "typescript" } }, { "py", new[] { "python" } }, { "k8s", new[] { "kubernetes" } },
+            { "container", new[] { "docker" } }, { "login", new[] { "auth", "authentication" } }, { "signin", new[] { "auth", "authentication" } }, { "auth", new[] { "authentication" } },
+            { "ugly", new[] { "design", "ui", "redesign" } }, { "beautiful", new[] { "design", "ui" } }, { "modern", new[] { "design" } }, { "ui", new[] { "interface", "design" } },
+            { "crash", new[] { "bug", "debug" } }, { "bug", new[] { "debug" } }, { "broken", new[] { "bug", "debug" } }, { "error", new[] { "debug" } },
+            { "slow", new[] { "performance", "optimize" } }, { "fast", new[] { "performance", "optimize" } }, { "speed", new[] { "performance", "optimize" } },
+            { "scrape", new[] { "scraper", "scraping" } }, { "keyboard", new[] { "accessibility" } }, { "reader", new[] { "accessibility" } },
+            { "payment", new[] { "stripe" } }, { "subscription", new[] { "stripe", "payment" } }, { "vram", new[] { "memory", "gguf" } }, { "quantized", new[] { "gguf" } },
+            { "transcribe", new[] { "transcription", "audio" } }, { "recording", new[] { "audio" } }, { "caption", new[] { "transcript", "subtitle" } },
+            { "3d", new[] { "threejs", "webgl" } }, { "json", new[] { "structured" } }, { "holes", new[] { "vulnerability" } }, { "hole", new[] { "vulnerability", "security" } },
+            { "pipeline", new[] { "ci", "workflow" } }, { "embedding", new[] { "rag", "vector" } }, { "video", new[] { "remotion" } }, { "conflict", new[] { "merge" } }
+        };
+
+        private readonly List<Skill> _skills = new List<Skill>();
+        private readonly Dictionary<string, double> _rarity = new Dictionary<string, double>();
+
+        /// <summary>Folders that hold skills, the project's own first. PORTABLE_SKILL_DIRS (separated by ;) replaces the user's folders.</summary>
+        public static List<string> Roots(string workspace)
+        {
+            var roots = new List<string>();
+            if (!string.IsNullOrWhiteSpace(workspace))
+                foreach (var d in new[] { ".opencode", ".agents", ".claude" }) roots.Add(Path.Combine(workspace, d, "skills"));
+            string set = Environment.GetEnvironmentVariable("PORTABLE_SKILL_DIRS");
+            if (!string.IsNullOrWhiteSpace(set))
+            {
+                foreach (var d in set.Split(';')) if (d.Trim() != "") roots.Add(d.Trim());
+                return roots;
+            }
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); // not %USERPROFILE%: the launcher points that at the kit
+            roots.Add(Path.Combine(home, ".agents", "skills"));
+            roots.Add(Path.Combine(home, ".claude", "skills"));
+            roots.Add(Path.Combine(home, ".config", "opencode", "skills"));
+            return roots;
+        }
+
+        public SkillLibrary(IEnumerable<string> roots)
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var root in roots) Collect(root, root, 0, names);
+            foreach (var s in _skills)
+                foreach (var w in s.Words.Keys) { double n; _rarity.TryGetValue(w, out n); _rarity[w] = n + 1; }
+            foreach (var w in new List<string>(_rarity.Keys)) _rarity[w] = Math.Log(1 + _skills.Count / _rarity[w]);
+        }
+
+        private void Collect(string root, string dir, int depth, HashSet<string> names)
+        {
+            try
+            {
+                string file = Path.Combine(dir, "SKILL.md");
+                if (File.Exists(file)) { if (depth > 0) Add(root, file, names); return; }
+                if (depth >= MaxDepth || !Directory.Exists(dir)) return;
+                foreach (var d in Directory.GetDirectories(dir)) Collect(root, d, depth + 1, names);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        private void Add(string root, string file, HashSet<string> names)
+        {
+            string header, body;
+            Split(File.ReadAllText(file, Encoding.UTF8), out header, out body);
+            if (Regex.IsMatch(header, @"(?im)^disable-model-invocation:\s*[""']?true")) return;
+            string folder = Path.GetDirectoryName(file);
+            string name = Field(header, "name");
+            if (!Regex.IsMatch(name, @"^[\w.:-]+$")) name = Path.GetFileName(folder);
+            if (!names.Add(name)) return;
+
+            var s = new Skill { Name = name, Description = Field(header, "description"), Root = root.TrimEnd('\\', '/'), Folder = folder, File = file, Words = new Dictionary<string, double>() };
+            s.NameWords = new HashSet<string>(WordsOf(name));
+            string start = body.Length > 6000 ? body.Substring(0, 6000) : body;
+            Weigh(s, start, 0.25, 1.0);
+            foreach (Match h in Regex.Matches(start, @"(?m)^#{1,3}\s+(.+)$")) Weigh(s, h.Groups[1].Value, 0.6, 1.2);
+            Weigh(s, s.Description, 2.0, 3.0);
+            Weigh(s, name, 4.0, 4.0);
+            _skills.Add(s);
+        }
+
+        // Adds `weight` for each time a word occurs, up to `most` for this part of the skill.
+        private static void Weigh(Skill s, string text, double weight, double most)
+        {
+            var here = new Dictionary<string, double>();
+            foreach (var w in WordsOf(text)) { double n; here.TryGetValue(w, out n); here[w] = Math.Min(most, n + weight); }
+            foreach (var kv in here) { double n; s.Words.TryGetValue(kv.Key, out n); s.Words[kv.Key] = n + kv.Value; }
+        }
+
+        private static void Split(string text, out string header, out string body)
+        {
+            var m = Regex.Match(text, @"\A\uFEFF?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\z)", RegexOptions.Singleline);
+            header = m.Success ? m.Groups[1].Value : "";
+            body = m.Success ? text.Substring(m.Length) : text;
+        }
+
+        // One field of the header: plain, in quotes, or a block over several lines (> or |).
+        private static string Field(string header, string key)
+        {
+            var m = Regex.Match(header, @"(?m)^" + key + @":[ \t]*(.*(?:\r?\n[ \t]+.*)*)");
+            if (!m.Success) return "";
+            string v = Regex.Replace(m.Groups[1].Value, @"^[>|][+-]?(?=\s)", "");
+            v = Regex.Replace(v, @"\s+", " ").Trim();
+            if (v.Length > 1 && (v[0] == '"' || v[0] == '\'') && v[v.Length - 1] == v[0]) v = v.Substring(1, v.Length - 2).Replace("\\\"", "\"").Replace("''", "'");
+            return v;
+        }
+
+        // Next.js, Node.js, Three.js...: one word, as in the names of skills (nextjs).
+        private static string JoinJs(string text)
+        {
+            return Regex.Replace(text ?? "", @"(?i)\b(next|node|three|vue|nuxt|nest|express|react|discord|chart|d3|p5)\.js\b", "$1js");
+        }
+
+        private static IEnumerable<string> WordsOf(string text)
+        {
+            foreach (Match m in Regex.Matches(JoinJs(text).ToLowerInvariant(), @"[\p{L}\p{Nd}]+(?:[+#]+)?"))
+                if (!Ignored.Contains(m.Value) && (m.Length > 1 || m.Value == "c")) yield return Stem(m.Value);
+        }
+
+        // Cuts common endings, so that "merging", "merged" and "merges" are one word.
+        private static string Stem(string w)
+        {
+            if (w.Length > 4 && w.EndsWith("ies")) w = w.Substring(0, w.Length - 3) + "y";
+            else if (w.Length > 3 && w.EndsWith("s") && !w.EndsWith("ss") && !w.EndsWith("us") && !w.EndsWith("is") && !w.EndsWith("js")) w = w.Substring(0, w.Length - 1);
+            foreach (var end in new[] { "ization", "isation", "izing", "ising", "ized", "ised", "ation", "ing", "ed", "er" })
+                if (w.Length - end.Length >= 4 && w.EndsWith(end)) { w = w.Substring(0, w.Length - end.Length); break; }
+            if (w.Length > 4 && w[w.Length - 1] == w[w.Length - 2] && w[w.Length - 1] != 's' && w[w.Length - 1] != 'l') w = w.Substring(0, w.Length - 1);
+            if (w.Length > 4 && w.EndsWith("ize")) return w.Substring(0, w.Length - 3);
+            return w.Length > 4 && w.EndsWith("e") ? w.Substring(0, w.Length - 1) : w;
+        }
+
+        private static readonly Dictionary<string, string[]> AlsoMeansStemmed = StemAll();
+        private static Dictionary<string, string[]> StemAll()
+        {
+            var all = new Dictionary<string, string[]>();
+            foreach (var kv in AlsoMeans) all[Stem(kv.Key)] = Array.ConvertAll(kv.Value, Stem);
+            return all;
+        }
+
+        /// <summary>The best matches, best first. With `sure`, only those that clearly belong to the text.</summary>
+        public List<Skill> Find(string text, int most, bool sure)
+        {
+            // "main.ts" names a file; it does not ask for TypeScript advice. Document endings such as .pdf stay.
+            text = Regex.Replace(JoinJs(text), @"(?i)[\w-]+\.(?:[cm]?[jt]sx?|py|json|ya?ml|toml|cs|rs|cpp|c|h|java|go|css|html?|md|txt|ps1|sh|env|ini|log)\b", " ");
+            var asked = new Dictionary<string, double>();
+            foreach (var w in WordsOf(text)) asked[w] = 1;
+            foreach (var w in new List<string>(asked.Keys))
+            {
+                string[] others;
+                if (!AlsoMeansStemmed.TryGetValue(w, out others)) continue;
+                foreach (var o in others) if (!asked.ContainsKey(o)) asked[o] = 0.8;
+            }
+
+            var hits = new List<KeyValuePair<double, Skill>>();
+            foreach (var s in _skills)
+            {
+                double score = 0, strong = 0;
+                foreach (var kv in asked)
+                {
+                    double weight;
+                    if (!s.Words.TryGetValue(kv.Key, out weight)) continue;
+                    double points = kv.Value * _rarity[kv.Key] * weight * 2.5 / (weight + 1.5);
+                    score += points;
+                    if (weight >= 2) strong += points; // it is in the name or description, not only somewhere in the text
+                }
+                if (score <= 0) continue;
+                int covered = 0;
+                foreach (var w in s.NameWords) if (asked.ContainsKey(w)) covered++;
+                if (s.NameWords.Count > 0) score *= 1 + 0.3 * covered / s.NameWords.Count;
+                if (sure && (strong < SureScore || covered == 0)) continue;
+                hits.Add(new KeyValuePair<double, Skill>(score, s));
+            }
+            hits.Sort((a, b) => { int c = b.Key.CompareTo(a.Key); return c != 0 ? c : string.CompareOrdinal(a.Value.Name, b.Value.Name); });
+
+            var best = new List<Skill>();
+            foreach (var h in hits)
+            {
+                if (best.Count == most || h.Key < hits[0].Key * (sure ? 0.55 : 0.25)) break;
+                best.Add(h.Value);
+            }
+            return best;
+        }
+        private const double SureScore = 5.0;
+
+        private static string Lines(List<Skill> skills, bool withFile = false)
+        {
+            var text = new StringBuilder();
+            foreach (var s in skills)
+            {
+                string d = s.Description.Length > DescriptionChars ? s.Description.Substring(0, DescriptionChars).TrimEnd() + "..." : s.Description;
+                text.Append("- ").Append(s.Name).Append(": ").Append(d);
+                if (withFile) text.Append(" -> ").Append(s.File);
+                text.Append('\n');
+            }
+            return text.ToString();
+        }
+
+        /// <summary>For find_skill, or with `withFile` for the command: a model without use_skill reads the file itself.</summary>
+        public string FindText(string query, bool withFile = false)
+        {
+            if (string.IsNullOrWhiteSpace(query)) return "find_skill needs a query: a few words about the work, such as: merge pdf files";
+            var found = Find(query, 5, false);
+            if (found.Count == 0) return "No skill matches. Try other words once, or continue without one.";
+            return Lines(found, withFile) + (withFile ? "Read the file of one that fits, then follow it." : "Load one with use_skill if it fits.");
+        }
+
+        /// <summary>
+        /// What the launcher adds to a task: the skills that clearly fit, with descriptions, and the names of the others. A model can tell from
+        /// a name what a search for words misses. Names of a large collection would fill the request, so then there is only the search.
+        /// </summary>
+        public string SuggestText(string task)
+        {
+            if (_skills.Count == 0) return "";
+            var found = Find(task, 3, true);
+            var text = new StringBuilder("## Skills\nThis computer has " + _skills.Count + " skills: tested instructions for a kind of work, each a folder with a SKILL.md. If one fits the task, read its SKILL.md before you start and follow it; " +
+                "paths in it start at its folder. Small edits need none. To see what skills are for, search in the shell: portable-mcp --find-skill \"a few words\"\n");
+            if (found.Count > 0) text.Append("May fit this task:\n").Append(Lines(found, true));
+
+            var names = new StringBuilder();
+            foreach (var root in _skills.ConvertAll(s => s.Root).Distinct())
+            {
+                var here = new List<string>();
+                foreach (var s in _skills) if (s.Root == root && !found.Contains(s)) here.Add(s.Folder.Substring(root.Length + 1));
+                here.Sort(StringComparer.OrdinalIgnoreCase);
+                if (here.Count > 0) names.Append("Names in " + root + ": " + string.Join(", ", here.ToArray()) + "\n");
+            }
+            return text.ToString() + (names.Length <= MaxNamesChars ? names.ToString() : "");
+        }
+
+        public string UseText(string name, int part)
+        {
+            name = (name ?? "").Trim();
+            var s = _skills.Find(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (s == null)
+            {
+                var near = Find(name, 3, false);
+                return "No skill named '" + name + "'." + (near.Count > 0 ? " Closest:\n" + Lines(near) : " Search with find_skill.");
+            }
+            string header, body;
+            Split(File.ReadAllText(s.File, Encoding.UTF8), out header, out body);
+            body = body.Trim();
+            int parts = Math.Max(1, (body.Length + PartChars - 1) / PartChars);
+            if (part < 1) part = 1;
+            if (part > parts) return "Skill '" + s.Name + "' has no part " + part + ", only " + parts + ".";
+
+            var text = new StringBuilder("Skill: " + s.Name + (parts > 1 ? " (part " + part + " of " + parts + ")" : "") + "\n");
+            if (part == 1)
+            {
+                text.Append("Folder: ").Append(s.Folder).Append(" (paths in the text start here)\n");
+                var files = OtherFiles(s);
+                if (files.Count > 0) text.Append("Files: ").Append(string.Join(", ", files.ToArray())).Append('\n');
+            }
+            text.Append('\n').Append(body.Substring((part - 1) * PartChars, Math.Min(PartChars, body.Length - (part - 1) * PartChars)));
+            if (part < parts) text.Append("\n\n[The skill goes on: call use_skill with name=" + s.Name + " and part=" + (part + 1) + " if you need the rest.]");
+            return text.ToString();
+        }
+
+        private static List<string> OtherFiles(Skill s)
+        {
+            var files = new List<string>();
+            try
+            {
+                foreach (var f in Directory.GetFiles(s.Folder, "*", SearchOption.AllDirectories))
+                {
+                    if (string.Equals(f, s.File, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (files.Count == 20) { files.Add("..."); break; }
+                    files.Add(f.Substring(s.Folder.Length + 1));
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return files;
         }
     }
 
@@ -672,6 +978,12 @@ namespace PortableMcp
             };
         }
 
+        private SkillLibrary _skills;
+        private SkillLibrary Skills()
+        {
+            return _skills ?? (_skills = new SkillLibrary(SkillLibrary.Roots(_defaultWorkspace)));
+        }
+
         private object HandleToolsList()
         {
             var tools = new object[]
@@ -685,6 +997,29 @@ namespace PortableMcp
                             { "workspace", Prop("string", "Optional project workspace directory to inspect its qa.db and qa-env server state.") }
                         },
                         null
+                    )
+                ),
+                ToolDef(
+                    "find_skill",
+                    "Search the skills on this computer: tested instructions for a kind of work (documents, design, frameworks, databases, testing, research...). Search before you start work in a field that has its own rules; not needed for small edits.",
+                    MakeSchema(
+                        new Dictionary<string, object>
+                        {
+                            { "query", Prop("string", "What the work is, in a few words.") }
+                        },
+                        new[] { "query" }
+                    )
+                ),
+                ToolDef(
+                    "use_skill",
+                    "Load the instructions of one skill by its name, then follow them.",
+                    MakeSchema(
+                        new Dictionary<string, object>
+                        {
+                            { "name", Prop("string", "Name from find_skill.") },
+                            { "part", Prop("integer", "For long skills: which part (default 1).") }
+                        },
+                        new[] { "name" }
                     )
                 ),
                 ToolDef(
@@ -943,6 +1278,10 @@ namespace PortableMcp
                         return ToolStatus(args);
                     case "list_models":
                         return ToolListModels(args);
+                    case "find_skill":
+                        return ToolResult(Skills().FindText(JsonUtil.GetStr(args, "query")), false);
+                    case "use_skill":
+                        return ToolResult(Skills().UseText(JsonUtil.GetStr(args, "name"), JsonUtil.GetInt(args, "part", 1)), false);
                     case "read_external":
                         return ToolReadExternal(args);
                     case "find_external":
@@ -2960,6 +3299,8 @@ namespace PortableMcp
             string coreUrl = Environment.GetEnvironmentVariable("JARVIS_CORE_URL") ?? "http://127.0.0.1:11440";
             bool debugStderr = false;
             bool forceJarvis = false;
+            bool suggestSkills = false;
+            string findSkill = null;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -2968,14 +3309,28 @@ namespace PortableMcp
                 {
                     Console.Error.WriteLine("Portable Agentic Dev Kit MCP Server (stdio JSON-RPC 2.0)");
                     Console.Error.WriteLine("Usage: portable-mcp.exe [--kit-root DIR] [--workspace DIR] [--log FILE] [--core-url URL] [--jarvis] [--debug-stderr]");
+                    Console.Error.WriteLine("       portable-mcp.exe --find-skill WORDS [--workspace DIR]   prints the skills that match");
+                    Console.Error.WriteLine("       portable-mcp.exe --suggest-skills [--workspace DIR]   reads a task from stdin, prints the skills that fit it");
                     return 0;
                 }
                 if (a == "--kit-root" && i + 1 < args.Length) { explicitRoot = args[++i]; continue; }
                 if (a == "--workspace" && i + 1 < args.Length) { defaultWs = args[++i]; continue; }
                 if (a == "--log" && i + 1 < args.Length) { logPath = args[++i]; continue; }
                 if (a == "--core-url" && i + 1 < args.Length) { coreUrl = args[++i]; continue; }
+                if (a == "--find-skill" && i + 1 < args.Length) { findSkill = args[++i]; continue; }
+                if (a == "--suggest-skills") { suggestSkills = true; continue; }
                 if (a == "--jarvis") { forceJarvis = true; continue; }
                 if (a == "--debug-stderr") { debugStderr = true; continue; }
+            }
+
+            if (suggestSkills || findSkill != null)
+            {
+                var utf8 = new UTF8Encoding(false);
+                if (defaultWs == "") defaultWs = Environment.GetEnvironmentVariable("PORTABLE_WORKDIR") ?? "";
+                var skills = new SkillLibrary(SkillLibrary.Roots(defaultWs));
+                string answer = findSkill != null ? skills.FindText(findSkill, true) + "\n" : skills.SuggestText(new StreamReader(Console.OpenStandardInput(), utf8).ReadToEnd());
+                using (var o = new StreamWriter(Console.OpenStandardOutput(), utf8)) o.Write(answer);
+                return 0;
             }
 
             string kitRoot = DetectKitRoot(explicitRoot);
