@@ -12,12 +12,21 @@ $Key = "TEST-KEY-" + [guid]::NewGuid().ToString("N")
 $script:Failed = 0
 function Check([bool]$ok, [string]$what) { if ($ok) { "ok    $what" } else { "FAIL  $what"; $script:Failed++ } }
 
-$server = Start-Job -ArgumentList $Port {
-    param($Port)
+$MasterFile = Join-Path ([System.IO.Path]::GetTempPath()) "kit-master-$Port.json"
+Remove-Item $MasterFile -ErrorAction SilentlyContinue
+$server = Start-Job -ArgumentList $Port, $MasterFile {
+    param($Port, $MasterFile)
     $l = [System.Net.HttpListener]::new(); $l.Prefixes.Add("http://localhost:$Port/"); $l.Start()
     while ($true) {
         $c = $l.GetContext()
         if ($c.Request.Url.AbsolutePath -eq "/stop") { $c.Response.Close(); $l.Stop(); return }
+        if ($c.Request.Url.AbsolutePath -eq "/v1/master") { # Core's record of who the master is
+            $record = if (Test-Path $MasterFile) { [System.IO.File]::ReadAllText($MasterFile) } else { '{"who":"local","remote":null}' }
+            "CORE $($c.Request.Url.Query)"
+            $b = [System.Text.Encoding]::UTF8.GetBytes($record)
+            $c.Response.ContentType = "application/json"
+            $c.Response.OutputStream.Write($b, 0, $b.Length); $c.Response.Close(); continue
+        }
         $body = [System.IO.StreamReader]::new($c.Request.InputStream).ReadToEnd()
         $model = try { ($body | ConvertFrom-Json).model } catch { "" }
         "$($c.Request.HttpMethod) $($c.Request.Url.AbsolutePath) | $($c.Request.Headers['Authorization']) | $model | $($body.Length) characters"
@@ -52,7 +61,9 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "the MCP server does not compile" }
     }
     function Ask($endpoint, $extra = @{}, $Goal = "Say hello.") {
-        $a = @{ goal = $Goal; workspace = $work; backend = "cloud"; timeout_sec = 90; endpoint = $endpoint } + $extra
+        $a = @{ goal = $Goal; workspace = $work; backend = "cloud"; timeout_sec = 90 }
+        if ($endpoint) { $a.endpoint = $endpoint }
+        foreach ($k in $extra.Keys) { $a[$k] = $extra[$k] }
         $lines = @(
             (@{ jsonrpc = "2.0"; id = 1; method = "initialize"; params = @{ protocolVersion = "2024-11-05"; capabilities = @{}; clientInfo = @{ name = "t"; version = "1" } } } | ConvertTo-Json -Depth 8 -Compress),
             (@{ jsonrpc = "2.0"; id = 2; method = "tools/call"; params = @{ name = "run_agent_task"; arguments = $a } } | ConvertTo-Json -Depth 8 -Compress))
@@ -80,6 +91,20 @@ try {
     }
     Check (-not (Receive-Job $server | Out-String).Trim()) "and nothing was sent for it"
 
+    # With a remote master, a task that was given no address takes the one Core names.
+    $keyFile = "$work-local.key"; Set-Content $keyFile $Key -Encoding ascii
+    @{ who = "remote"; remote = @{ url = "http://localhost:$Port/v1"; key_file = $keyFile; model = "master-model"; context = $Context; module_context = 65536 } } |
+        ConvertTo-Json -Compress | Set-Content $MasterFile -Encoding ascii
+    $previousCore = $env:JARVIS_CORE_URL; $env:JARVIS_CORE_URL = "http://localhost:$Port"
+    try {
+        $out = Ask $null
+        $seen = (Receive-Job $server | Out-String)
+        Check ($seen -match "CORE \?module=agentic-dev-kit" -and $seen -match [regex]::Escape("| Bearer $Key | master-model")) "a task asks Core who the master is and uses it"
+        Check (-not $out.Contains($Key)) "without showing its key"
+        Remove-Item $MasterFile
+        $null = Ask $null @{ backend = "local"; use_core = "standalone"; timeout_sec = 30; model = "no-such-model" }
+        Check (-not ((Receive-Job $server | Out-String) -match "master-model")) "a local task never goes to it"
+    } finally { $env:JARVIS_CORE_URL = $previousCore; Remove-Item $keyFile, $MasterFile -ErrorAction SilentlyContinue }
     $previousDirs = $env:PORTABLE_SKILL_DIRS; $env:PORTABLE_SKILL_DIRS = "$work-skills"
     foreach ($s in @("folding-cranes", "Fold paper cranes."), @("other-thing", "Something else.")) {
         New-Item -ItemType Directory "$work-skills\$($s[0])" | Out-Null

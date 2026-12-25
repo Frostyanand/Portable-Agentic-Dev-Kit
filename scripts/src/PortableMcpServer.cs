@@ -1844,12 +1844,37 @@ namespace PortableMcp
             return TailString(rawOut, 16000);
         }
 
+        /// <summary>
+        /// The remote model, when Core says it is Jarvis's master for coding tasks: its address, key and how much it holds.
+        /// Without Core, or with a local master, or with coding switched off for it, this is null and nothing changes.
+        /// </summary>
+        private Dictionary<string, object> MasterEndpoint()
+        {
+            var found = JsonUtil.TryParseAny(TryHttpGet(_coreUrl + "/v1/master?module=agentic-dev-kit", 2000)) as Dictionary<string, object>;
+            var far = found != null && JsonUtil.GetStr(found, "who") == "remote" ? JsonUtil.GetDict(found, "remote") : null;
+            if (far == null) return null;
+            try
+            {
+                return new Dictionary<string, object>
+                {
+                    { "base_url", JsonUtil.GetStr(far, "url") },
+                    { "api_key", File.ReadAllText(JsonUtil.GetStr(far, "key_file")).Trim() },
+                    { "model", JsonUtil.GetStr(far, "model") },
+                    { "context_limit", JsonUtil.GetInt(far, "module_context", JsonUtil.GetInt(far, "context", 0)) }
+                };
+            }
+            catch (Exception) { return null; }
+        }
+
         private Dictionary<string, object> ToolRunAgentTask(Dictionary<string, object> args)
         {
             string taskId = SanitizeTaskId(JsonUtil.GetStr(args, "task_id", ""));
             if (string.IsNullOrWhiteSpace(taskId)) taskId = GenerateTaskId();
 
             var endpoint = JsonUtil.GetDict(args, "endpoint");
+            // a task that may run off this computer follows the master; one that asked for the local model stays local
+            string asked = JsonUtil.GetStr(args, "backend", "local").Trim().ToLowerInvariant();
+            if (endpoint == null && (asked == "cloud" || asked == "auto")) endpoint = MasterEndpoint();
             if (endpoint != null)
             {
                 Uri address;
