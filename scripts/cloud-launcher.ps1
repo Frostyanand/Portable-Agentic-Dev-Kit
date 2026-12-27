@@ -66,9 +66,21 @@ function Ensure-CSharpBinary {
         ) | Where-Object { Test-Path $_ } | Select-Object -First 1
         if (-not $csc) { throw ".NET Framework 4.0 csc.exe not found." }
         Write-Host "Compiling $Label..." -NoNewline -ForegroundColor Yellow
-        & $csc /nologo /target:exe "/out:$ExePath" /r:System.Web.Extensions.dll $SrcPath
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $ExePath)) {
-            throw "Failed to compile $SrcPath (exit $LASTEXITCODE)"
+        # Built beside the target and then swapped in: Windows will not overwrite a program that is running (Jarvis keeps
+        # the tool server open), but it lets one be renamed. The running copy finishes on the old file.
+        $build = Join-Path (Split-Path -Parent $ExePath) ".build-$PID"
+        New-Item -ItemType Directory -Path $build -Force | Out-Null
+        $fresh = Join-Path $build (Split-Path -Leaf $ExePath)
+        try {
+            & $csc /nologo /target:exe "/out:$fresh" /r:System.Web.Extensions.dll $SrcPath
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $fresh)) {
+                throw "Failed to compile $SrcPath (exit $LASTEXITCODE)"
+            }
+            Remove-Item "$ExePath.old-*" -Force -ErrorAction SilentlyContinue  # left by earlier swaps, once nothing runs them
+            if (Test-Path $ExePath) { Move-Item $ExePath "$ExePath.old-$([DateTime]::UtcNow.Ticks)" }
+            Move-Item $fresh $ExePath
+        } finally {
+            Remove-Item $build -Recurse -Force -ErrorAction SilentlyContinue
         }
         Write-Host " [OK]" -ForegroundColor Green
     }
